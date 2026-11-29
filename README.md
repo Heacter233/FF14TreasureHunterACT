@@ -579,6 +579,244 @@ FF14TreasureHunterACT/
 | `VaultMapRegistry.cs` / `MapConfigManager.cs` | 地图注册与 `maps_v2.json` 同步 |
 | `Plugin.cs` | 各种地址常量（`RecommendUrl` 等） |
 
+### 7. 最小可用实现示例（SQL + 生成 summary）
+
+下面是**示例代码，不是本项目的服务器源码**，只演示「怎么从上传数据算出建议接口要的字段」，你可以用任何语言重写。
+
+#### 7.1 表结构（SQLite 语法）
+
+```sql
+CREATE TABLE tasks (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  fingerprint  TEXT UNIQUE,          -- 去重指纹：map_id + start_time + 层数
+  map_id       TEXT NOT NULL,
+  mode         TEXT NOT NULL,        -- door / plate
+  contributor  TEXT,
+  start_time   TEXT,                 -- UTC
+  end_time     TEXT,
+  created_at   TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE layers (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id         INTEGER NOT NULL,
+  layer_num       INTEGER NOT NULL,
+  monster         TEXT,              -- 代表怪
+  monsters        TEXT,              -- JSON 数组
+  specials        TEXT,              -- JSON { "黄金猫": 1 }
+  items           TEXT,              -- JSON 数组
+  door_chosen     TEXT,              -- 左/中/右
+  door_result     TEXT,              -- success / fail
+  door_guaranteed INTEGER DEFAULT 0,
+  plate_result    TEXT               -- success / fail（盘子图）
+);
+
+CREATE INDEX idx_layers_task ON layers(task_id);
+CREATE INDEX idx_tasks_map   ON tasks(map_id, mode);
+```
+
+#### 7.2 能直接算的部分：按门 / 按层
+
+```sql
+-- 每张图每层每个门：n（判定次数）、wins（下去次数）
+SELECT l.layer_num,
+       l.door_chosen AS door,
+       COUNT(*) AS n,
+       SUM(CASE WHEN l.door_result = 'success' THEN 1 ELSE 0 END) AS wins
+FROM layers l JOIN tasks t ON t.id = l.task_id
+WHERE t.map_id = :map AND t.mode = 'door'
+  AND l.door_chosen IS NOT NULL AND l.door_result IS NOT NULL
+GROUP BY l.layer_num, l.door_chosen;
+```
+
+盘子图同理，把 `door_result` 换成 `plate_result` 即可得到 `judged / descended`。
+
+#### 7.3 combo 统计要「先算频率，再在代码里分组」
+
+combo 键依赖白名单和「本图各怪出现次数」，SQL 不好直接拼，建议：
+
+```text
+1. 统计 monster_freq：该图每个白名单普通怪在整个数据集里的出现层数
+   SELECT monster, COUNT(*) FROM layers JOIN tasks ... WHERE map_id=? AND monster IS NOT NULL
+   GROUP BY monster;            → monster_freq{怪:次数}
+
+2. 遍历该图每一层（带上 monsters / specials / items）：
+   - 代表怪 = monsters ∩ 白名单 里，monster_freq 最小的一只（并列按名字 Ordinal）
+   - 选门 combo 键 = 代表怪 + 特殊怪（每个按 count 重复）+ ...
+   - 盘子 combo 键 = 选门键 + "|" + 白名单物品（去重排序，用 + 连接）
+   - 把结果累加到 [层][combo][门] 的 n / wins
+```
+
+#### 7.4 Wilson 下界（建议接口里每个比例都用它）
+
+```php
+function wilson_lower($wins, $n, $z = 1.96) {
+    if ($n <= 0) return 0.0;
+    $p = $wins / $n;
+    $d = 1 + $z * $z / $n;
+    $c = $p + $z * $z / (2 * $n);
+    $r = $z * sqrt($p * (1 - $p) / $n + $z * $z / (4 * $n * $n));
+    $v = ($c - $r) / $d;
+    return $v < 0 ? 0.0 : $v;
+}
+```
+
+#### 7.5 生成 `summary.json` 的骨架
+
+> 示例用了 PHP 7 的 `??` 与 `[]` 短数组语法；PHP 5.6 下把 `??` 换成 `isset() ? :` 即可，逻辑不变。
+
+```php
+<?php
+// 示例：只做「选门 + 盘子」两个维度，字段与 recommend 接口一致
+$DB   = new PDO('sqlite:data/g10.sqlite');
+$DATA = 'data';
+
+$maps   = json_decode(file_get_contents("$DATA/maps_v2.json"), true)['maps'];
+$mdata  = json_decode(file_get_contents("$DATA/monster_data.json"), true)['maps'];
+$items  = json_decode(file_get_contents("$DATA/item_whitelist.json"), true)['maps'];
+
+function wilson_lower($wins, $n, $z = 1.96) {
+    if ($n <= 0) return 0.0;
+    $p = $wins / $n;
+    $d = 1 + $z * $z / $n;
+    $c = $p + $z * $z / (2 * $n);
+    $r = $z * sqrt($p * (1 - $p) / $n + $z * $z / (4 * $n * $n));
+    $v = ($c - $r) / $d;
+    return $v < 0 ? 0.0 : $v;
+}
+
+$out = ['schema' => 1, 'generated_at' => gmdate('Y-m-d\TH:i:s\Z'), 'maps' => []];
+
+foreach ($maps as $m) {
+    $id   = $m['map_id'];
+    $mode = $m['zones'][0]['mode'];                 // door / plate
+    $allowedMon = array_column($mdata[$id]['monsters'] ?? [], 'name');
+    $allowedSpc = array_column($mdata[$id]['specials'] ?? [], 'name');
+    $allowedItm = $items[$id]['items'] ?? [];
+
+    // ---- monster_freq ----
+    $freq = [];
+    $st = $DB->prepare("SELECT l.monster AS mn, COUNT(*) AS c FROM layers l
+                        JOIN tasks t ON t.id = l.task_id
+                        WHERE t.map_id = ? AND l.monster IS NOT NULL GROUP BY l.monster");
+    $st->execute([$id]);
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) $freq[$r['mn']] = (int)$r['c'];
+
+    // ---- 逐层聚合 ----
+    $st = $DB->prepare("SELECT l.layer_num, l.monsters, l.specials, l.items,
+                               l.door_chosen, l.door_result, l.plate_result
+                        FROM layers l JOIN tasks t ON t.id = l.task_id
+                        WHERE t.map_id = ? AND l.layer_num >= 1");
+    $st->execute([$id]);
+
+    $layers = [];   // [层][combo][门] = ['n'=>, 'wins'=>]
+    $overall = [];  // [层][门]      = ['n'=>, 'wins'=>]
+    $plate  = [];   // [层][combo]   = ['n'=>, 'judged'=>, 'descended'=>]
+
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        $ln   = (int)$row['layer_num'];
+        $monds = json_decode($row['monsters'] ?: '[]', true) ?: [];
+        $spcs  = json_decode($row['specials'] ?: '{}', true) ?: [];
+        $itms  = json_decode($row['items'] ?: '[]', true) ?: [];
+
+        // 代表怪：白名单内、全局出现次数最少
+        $rep = null; $bf = PHP_INT_MAX;
+        foreach ($monds as $mn) {
+            if (!in_array($mn, $allowedMon, true)) continue;
+            $f = isset($freq[$mn]) ? $freq[$mn] : PHP_INT_MAX;
+            if ($rep === null || $f < $bf || ($f === $bf && strcmp($mn, $rep) < 0)) { $rep = $mn; $bf = $f; }
+        }
+        if ($rep === null) $rep = '未知';
+
+        $tokens = [$rep];
+        $keys = array_keys($spcs); sort($keys, SORT_STRING);
+        foreach ($keys as $k) {
+            if (!in_array($k, $allowedSpc, true)) continue;
+            for ($i = 0, $c = max(1, (int)$spcs[$k]); $i < $c; $i++) $tokens[] = $k;
+        }
+        $combo = implode('+', $tokens);
+
+        if ($mode === 'plate') {
+            if ($row['plate_result'] === null) continue;
+            $it = array_values(array_unique(array_filter($itms, function ($x) use ($allowedItm) {
+                return in_array($x, $allowedItm, true);
+            })));
+            sort($it, SORT_STRING);
+            $pkey = $combo . '|' . implode('+', $it);
+
+            $plate[$ln][$pkey]['n']        = ($plate[$ln][$pkey]['n'] ?? 0) + 1;
+            $plate[$ln][$pkey]['judged']   = ($plate[$ln][$pkey]['judged'] ?? 0) + 1;
+            $plate[$ln][$pkey]['descended']= ($plate[$ln][$pkey]['descended'] ?? 0)
+                                           + ($row['plate_result'] === 'success' ? 1 : 0);
+        } else {
+            $door = $row['door_chosen'];
+            if ($door === null || $row['door_result'] === null) continue;
+            $win = $row['door_result'] === 'success' ? 1 : 0;
+
+            $overall[$ln][$door]['n']    = ($overall[$ln][$door]['n'] ?? 0) + 1;
+            $overall[$ln][$door]['wins'] = ($overall[$ln][$door]['wins'] ?? 0) + $win;
+
+            $layers[$ln][$combo][$door]['n']    = ($layers[$ln][$combo][$door]['n'] ?? 0) + 1;
+            $layers[$ln][$combo][$door]['wins'] = ($layers[$ln][$combo][$door]['wins'] ?? 0) + $win;
+        }
+    }
+
+    // ---- 组装成接口结构（比例 + wilson）----
+    $node = [
+        'allowed_monsters' => $allowedMon,
+        'allowed_specials' => $allowedSpc,
+        'allowed_items'    => $allowedItm,
+        'monster_freq'     => $freq,
+        'layers'           => [],
+    ];
+    foreach ($overall as $ln => $doors) {
+        $od = [];
+        foreach ($doors as $door => $v) {
+            $od[$door] = ['n' => $v['n'], 'rate' => round($v['wins'] / $v['n'] * 100, 1),
+                          'wilson' => round(wilson_lower($v['wins'], $v['n']), 4)];
+        }
+        $node['layers'][(string)$ln] = ['overall_doors' => $od, 'combos' => []];
+    }
+    foreach ($layers as $ln => $combos) {
+        foreach ($combos as $combo => $doors) {
+            $d = []; $best = null;
+            foreach ($doors as $door => $v) {
+                $w = round(wilson_lower($v['wins'], $v['n']), 4);
+                $d[$door] = ['n' => $v['n'], 'rate' => round($v['wins'] / $v['n'] * 100, 1), 'wilson' => $w];
+                if ($best === null || $w > $best['wilson']) $best = ['door' => $door, 'n' => $v['n'],
+                    'rate' => $d[$door]['rate'], 'wilson' => $w];
+            }
+            $node['layers'][(string)$ln]['combos'][$combo] = ['n' => array_sum(array_column($d, 'n')),
+                                                              'best' => $best, 'doors' => $d];
+        }
+    }
+    if ($mode === 'plate') {
+        foreach ($plate as $ln => $combos) {
+            foreach ($combos as $key => $v) {
+                $node['plate'][(string)$ln][$key] = [
+                    'n' => $v['n'], 'judged' => $v['judged'], 'descended' => $v['descended'],
+                    'rate' => round($v['descended'] / $v['judged'] * 100, 1),
+                    'wilson' => round(wilson_lower($v['descended'], $v['judged']), 4),
+                ];
+            }
+        }
+    }
+
+    $out['maps'][$id] = $node;
+}
+
+$json = json_encode($out, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+$out['data_version'] = substr(md5($json), 0, 12);      // 内容变 → 版本变
+file_put_contents("$DATA/summary.json", json_encode($out, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+echo "summary.json ok\n";
+```
+
+要点：
+- `overall_doors` 必须每层都有（combo 没命中时插件靠它兜底）；
+- `combos` 里没数据的组合**不要写**，别塞 0；
+- 盘子图的 `plate` 字段没数据就整个不放；
+- 生成完顺手重算 `data_version`，插件靠它判断要不要重新拉。
+
 ---
 
 ## 关于自动更新
