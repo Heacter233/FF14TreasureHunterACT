@@ -12,6 +12,29 @@
 
 ---
 
+## 最近更新（1.2.2.x）
+
+配套数据站（宝库观测站）：<https://heikadi.top/FF14ds/WBKJ/deep/>
+
+### 1.2.2.1 — 盘子入口层修正 + 层级统计
+
+- **盘子入口层（第 0 层）**：盘子图刚进图没有怪，第一次启动魔法阵 / 潜网巡梦是**必定成功**的。现在这一层记为「第 0 层」，**不入库、不上传、不推建议**，判定成功后静默进入真正的第 1 层再开始采集 —— 修掉了旧版「整趟层号 +1、5 层变 6 层」的问题。
+- **盘子层级**：层级由「本层普通怪」决定（例如大梦层会出现超级索取猫）。多只怪同组出现时，命中任意一只已绑定的怪即算该层级。第 5 层按硬规则固定为**终层**。
+- **特殊层级**：老图叫「特殊召唤」、巡梦金库叫「奇梦」，只会出现在第 3、4 层，网页层级表里排在最后一列单独统计。
+- **召唤失败的怪**：不采集、不绑定、不进白名单，也不做任何特殊处理（失败后雷劈变化会重新成功，不影响统计）。
+- 已入库的历史盘子数据做了层号修正（删掉入口层、其余整体 −1），旧数据不用重传。
+
+### 1.2.2.0 — 大数据建议
+
+- **选门建议**（默认开）与**盘子建议**（默认关），可分别控制；样本不足时明确回「数据不足，无法给出建议」。
+- 盘子判断提前到**开宝箱（系统金币/物品）**时刻；开阵后补推、判定后兜底，服务端数据积累后**无需更新插件**即可自动生效。
+- 采集 / 上传 / 建议开关**改完立即生效**，不用重启插件。
+- 设置页数据网站入口改为站点卡片；建议同时进插件日志、悬浮窗、聊天窗口。
+
+> 服务端与网页面板为独立部署（见下文「配套数据服务器」），插件本身只负责采集、上传与请求建议。
+
+---
+
 ## 功能
 
 ### 数据统计
@@ -20,6 +43,12 @@
 - **层级记录** — 宝物库层级出现次数
 - **系统金收入** — 自动累加
 - **耗时统计**
+
+### 盘子玩法（挖宝盘）
+- **入口层（第 0 层）**：刚进图那层没有怪、必成功，只记日志不计入统计；判定成功后自动进入第 1 层
+- **层级采集**：按「本层普通怪」绑定的层级记录每层出现的层级（巡梦金库：小梦 / 中梦 / 大梦 / 终梦 / 奇梦；老图：下级 / 中级 / 上级 / 最终 / 特殊召唤）
+- **特殊层级**：只出现在第 3、4 层，单独一列统计
+- **终层硬规则**：第 5 层固定为终层
 
 ### 成本与收益
 - 工资设置：打工仔人数修正、每人每图工资、每图图钱、附加成本
@@ -85,6 +114,15 @@
 
 1. 确认已安装 ACT，并且**游戏日志记录**已开启
 2. 下载 `FF14TreasureHunterACT.dll`,`Web文件（web-pages.zip）`,`依赖文件（dependency.zip）`（单独下载或整合）
+
+   **下载渠道（二选一，内容一致）**
+
+   | 渠道 | 地址 | 说明 |
+   |---|---|---|
+   | GitHub Releases | <https://github.com/Heacter233/FF14TreasureHunterACT/releases> | 最新版优先发这里 |
+   | 蓝奏云 | <https://wwaln.lanzouc.com/b0188tu5tc>，密码 `bvev` | 国内下载快 |
+
+   嫌步骤多可直接下 `Full.setup.package（版本）.zip` 一键安装器。当前版本 **1.2.2.1**。
 3. dll放到 ACT 的插件目录：
    ```
    <ACT安装目录>\Plugins\FF14TreasureHunterACT.dll
@@ -332,6 +370,16 @@ FF14TreasureHunterACT/
 │  ├─ ConfigDefaults.cs            内置默认配置
 │  ├─ LogParser.cs                 ACT 日志行 → 结构化事件
 │  ├─ EventProcessor.cs            事件分发：地图/魔纹/出货/层级/系统金
+│  ├─ VaultCollector.cs            挖宝状态机：选门 / 盘子层级 / 入口层 / 预检
+│  ├─ VaultAuth.cs                 上传签名（X-Auth-Key）
+│  ├─ VaultUploader.cs             上传与待传队列、重试
+│  ├─ VaultMapRegistry.cs          地图注册表
+│  ├─ MapConfigManager.cs          地图配置与 maps_v2.json 同步
+│  ├─ RecommendationManager.cs     大数据建议（选门 / 盘子）与缓存
+│  ├─ CostCalculator.cs            工资 / 成本计算
+│  ├─ MessageComposer.cs           汇总消息拼装
+│  ├─ NotificationService.cs       通知（Windows / 聊天窗口）
+│  ├─ MobileAccessWindow.cs        手机查看（局域网二维码）
 │  ├─ Database.cs                  SQLite 存储
 │  ├─ SegmentManager.cs            分段快照
 │  ├─ FinancialManager.cs          成本与盈亏
@@ -350,6 +398,120 @@ FF14TreasureHunterACT/
 └─ packages/                       NuGet 包（.gitignore 忽略）
 ```
 ---
+## 配套数据服务器（自建）
+
+插件把「贡献数据」上传到自建站点，站点聚合后生成汇总数据，再供插件拉建议、供网页展示。链路如下：
+
+```
+客户端插件 ──POST upload.php──▶ SQLite(g10.sqlite) ──update_cache.php──▶ data/summary.json · overview.json
+     ▲                                                                              │
+     └──GET recommend.php?map=G18&version=…◀──────────── summary.json ◀────────────┘
+网页 index / map / layer / items / plate.php ──读 summary · overview──▶ 展示
+```
+
+> **白名单机制**：只有 `monster_data.json` / `item_whitelist.json` 里登记过的怪物与物品才会进统计和展示，误采集的数据不会污染页面。
+
+### 环境要求
+
+- Windows + IIS（Apache / nginx 同样可以），启用 PHP
+- **PHP 5.6+**（在 5.6.8 与 7.x 上验证过），需要 `pdo_sqlite`、`json`、`mbstring`
+- 不需要 MySQL：数据都在 `data/g10.sqlite`
+
+### 目录结构
+
+```
+站点根目录/
+├─ index.php  map.php  layer.php  items.php  plate.php     前端页面
+├─ upload.php          上传接口（校验 X-Auth-Key → 写库）
+├─ recommend.php       建议接口（X-Auth-Key + X-Client-Key → 读缓存）
+├─ update_cache.php    聚合：DB → data/summary.json、data/overview.json
+├─ lib.php             公共函数（白名单、层级推断、图标、格式化）
+├─ admin.php           后台（白名单 / 图标 / 盘子层级 / 缓存重建）
+├─ decor.php  share.php  data_live.php  data_freshness.php
+├─ css/  js/  images/{monsters,layers,items}/
+└─ data/
+   ├─ g10.sqlite                  采样库（tasks / layers 等表，由 upload.php 自动建表）
+   ├─ maps_v2.json                地图注册表（map_id、模式、门数、特殊怪）
+   ├─ monster_data.json           怪物白名单 + 图标关联
+   ├─ item_whitelist.json         物品白名单
+   ├─ plate_tiers.json            盘子层级配置（层级名 / 终层 / 特殊层 / 怪物绑定）
+   ├─ summary.json  overview.json 聚合缓存（update_cache.php 生成）
+   └─ client_key.php  admin_secret.php   客户端密钥 / 后台口令哈希（部署时生成，勿入库）
+```
+
+### 部署步骤
+
+1. **装环境**：IIS + PHP（`php.ini` 打开 `pdo_sqlite`），站点指向站点根目录。
+2. **传文件**：PHP + 前端 + `data/` 下的 JSON 配置；`g10.sqlite` 可以不给，首次上传会自动建表。
+3. **生成客户端密钥**：`php set_client_key.php` → 写入 `data/client_key.php`；把同一串密钥放进插件仓库的 `private/client_key.txt` 再编译（构建时注入 `SecretConfig.ClientKey`，**仓库本身不含密钥**）。
+4. **设置后台口令**：`php set_admin_password.php`（写入 `data/admin_secret.php`）。
+5. **初始化 / 迁移**：按需执行 `php migrate_v2.php`、`migrate_v3.php`、`migrate_v4.php`、`migrate_plate_layers.php`。
+6. **生成缓存**：`php update_cache.php` → 产出 `summary.json` / `overview.json`。
+7. **定时重建缓存**：Windows 计划任务每 5–15 分钟执行
+   `C:\php\php.exe <站点根目录>\update_cache.php`（网页数据更新延迟就是这个周期）。
+8. **备份**：定期备份 `data/g10.sqlite` 和 `data/*.json`；覆盖前建议先存 `*.bak.yyyyMMdd_HHmmss`。
+
+### 接口约定（客户端 ↔ 服务器）
+
+**上传** `POST /upload.php`
+
+| 项 | 说明 |
+|---|---|
+| 请求头 `X-Auth-Key` | HMAC 签名（时间戳参与，约 20 秒内有效，防重放） |
+| 请求体 | JSON：`{schema, map_id, zone_name, mode, door_count, map_type, party_ids[], start_time, end_time, end_reason, contributor, layers[]}` |
+| `layers[]` | 每层：`layer_num`、`monster`、`monsters[]`、`special_monsters{}`、`items[]`、`plate{}`（盘子结果） |
+
+**建议** `GET /recommend.php?map=G18&version=<已缓存版本>`
+
+| 项 | 说明 |
+|---|---|
+| 请求头 | `X-Auth-Key`（同上）+ `X-Client-Key`（编译期注入的客户端密钥） |
+| 返回 | `{schema, data_version, maps:{ "<map>": { layers: { "1": { overall, combos } } } }}`；`version` 与最新一致时返回 `{unchanged:true}` |
+
+**自更新** `version.json`（放在分发目录，例如 `/ACThtml/`）
+
+```json
+{
+  "html_version": "20261129",
+  "data_version": "20261013",
+  "plugin_version": "1.2.2.1",
+  "plugin_url": "https://<你的站点>/ACThtml/FF14TreasureHunterACT.dll",
+  "files": ["overlay.html", "history.html", "settings.html", "mobile.html"]
+}
+```
+
+### 关键源码在哪
+
+**客户端（本仓库）**
+
+| 文件 | 职责 |
+|---|---|
+| `FF14TreasureHunterACT/Plugin.cs` | ACT 插件入口、主面板与生命周期 |
+| `LogParser.cs` / `EventProcessor.cs` | 日志行解析与事件分发 |
+| `VaultCollector.cs` | 挖宝状态机：选门 / 盘子层号、**入口层**、开宝箱预检、层级采集 |
+| `VaultAuth.cs` | 上传用的 HMAC `X-Auth-Key` 签名 |
+| `VaultUploader.cs` | 上传、失败进待传队列、自动重试 |
+| `RecommendationManager.cs` | 建议数据拉取 / 缓存、选门与盘子建议生成 |
+| `VaultMapRegistry.cs` / `MapConfigManager.cs` | 地图注册与 `maps_v2.json` 同步 |
+| `DataUpdateManager.cs` / `HtmlUpdateManager.cs` / `PluginUpdateManager.cs` | 数据 / 网页 / 插件自更新 |
+| `Database.cs` | 本地 SQLite（历史记录） |
+| `OverlayServer.cs` | 网页面板 HTTP + WebSocket |
+
+**服务器端（独立部署，不随本仓库分发）**
+
+| 文件 | 职责 |
+|---|---|
+| `upload.php` | 校验签名与白名单 → 写入 `tasks` / `layers` |
+| `recommend.php` | 读 `summary.json`，按 `map` / `layer` / 组合键返回概率与样本量 |
+| `update_cache.php` | 聚合统计：选门矩阵、盘子层级、特殊怪、物品出货、贡献者、时间分布 |
+| `lib.php` | 白名单、层级推断（`d_plate_tier_match`）、图标解析、格式化 |
+| `admin.php` | 后台：白名单维护、图标维护、**盘子层级配置**、缓存重建 |
+| `map.php` / `plate.php` / `layer.php` / `items.php` / `index.php` | 站点页面（盘子五层 × 层级概率表、单层明细、物品分析等） |
+
+> 服务器端 PHP 涉及后台口令与推荐服务密钥，出于安全考虑**不在本公开仓库中**。需要自建同款数据站、或想拿这套脚本二次开发，可以开 issue 联系作者。
+
+---
+
 ## 关于自动更新
 
 ⚠️ **公开发布的构建会自动从本人服务器（`heikadi.top`）更新**。
