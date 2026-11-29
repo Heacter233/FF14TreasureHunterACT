@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
   <PropertyGroup>
@@ -104,6 +104,7 @@
   <ItemGroup>
     <Compile Include="ConfigDefaults.cs" />
     <Compile Include="ConfigManager.cs" />
+    <Compile Include="ConsentForm.cs" />
     <Compile Include="CostCalculator.cs" />
     <Compile Include="Database.cs" />
     <Compile Include="DataUpdateManager.cs" />
@@ -132,6 +133,11 @@
     <Compile Include="RunLabelManager.cs" />
     <Compile Include="SegmentManager.cs" />
     <Compile Include="StateTracker.cs" />
+    <Compile Include="VaultCollector.cs" />
+    <Compile Include="VaultAuth.cs" />
+    <Compile Include="RecommendationManager.cs" />
+    <Compile Include="VaultMapRegistry.cs" />
+    <Compile Include="VaultUploader.cs" />
   </ItemGroup>
   <ItemGroup>
     <None Include="app.config" />
@@ -152,5 +158,35 @@
       <ErrorText>这台计算机上缺少此项目引用的 NuGet 程序包。使用“NuGet 程序包还原”可下载这些程序包。有关更多信息，请参见 http://go.microsoft.com/fwlink/?LinkID=322105。缺少的文件是 {0}。</ErrorText>
     </PropertyGroup>
     <Error Condition="!Exists('..\packages\Stub.System.Data.SQLite.Core.NetFramework.1.0.119.0\build\net46\Stub.System.Data.SQLite.Core.NetFramework.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Stub.System.Data.SQLite.Core.NetFramework.1.0.119.0\build\net46\Stub.System.Data.SQLite.Core.NetFramework.targets'))" />
+  </Target>
+
+  <!-- ============================================================
+       客户端密钥注入（仓库不包含密钥本体）
+       密钥文件默认在 <repo>\private\client_key.txt，已加入 .gitignore。
+       没有该文件时编译出一把空密钥 → 推荐接口会拒绝，功能自动降级。
+       也可用 /p:ClientKeyFile=路径 指定。
+       ============================================================ -->
+  <PropertyGroup>
+    <ClientKeyFile Condition="'$(ClientKeyFile)' == ''">$(MSBuildThisFileDirectory)..\private\client_key.txt</ClientKeyFile>
+    <GeneratedSecretFile>$(IntermediateOutputPath)SecretConfig.g.cs</GeneratedSecretFile>
+  </PropertyGroup>
+
+  <Target Name="GenerateClientKey" BeforeTargets="BeforeCompile;CoreCompile">
+    <PropertyGroup>
+      <ClientKeyValue></ClientKeyValue>
+    </PropertyGroup>
+    <ReadLinesFromFile File="$(ClientKeyFile)" Condition="Exists('$(ClientKeyFile)')">
+      <Output TaskParameter="Lines" PropertyName="ClientKeyValue" />
+    </ReadLinesFromFile>
+    <WriteLinesToFile
+      File="$(GeneratedSecretFile)"
+      Lines="// 自动生成，请勿提交;namespace FF14TreasureHunterACT { public static class SecretConfig { public const string ClientKey = &quot;$(ClientKeyValue)&quot;%3B } }"
+      Overwrite="true"
+      WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(GeneratedSecretFile)" />
+    </ItemGroup>
+    <Message Importance="normal" Text="[ClientKey] $(ClientKeyValue.Length) 字符 $(ClientKeyFile)" Condition="Exists('$(ClientKeyFile)')" />
+    <Message Importance="high" Text="[ClientKey] 未提供密钥文件（$(ClientKeyFile)），推荐功能将在服务端被拒绝" Condition="!Exists('$(ClientKeyFile)')" />
   </Target>
 </Project>

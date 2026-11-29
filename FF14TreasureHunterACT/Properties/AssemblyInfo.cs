@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 // 控制。更改这些特性值可修改
 // 与程序集关联的信息。
 [assembly: AssemblyTitle("FF14TreasureHunterACT")]
-[assembly: AssemblyDescription("用于ACT的挖宝会计 | https://github.com/Heacter233/FF14TreasureHunterACT")]
+[assembly: AssemblyDescription("用于ACT的挖宝会计")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("Heacter")]
 [assembly: AssemblyProduct("FF14TreasureHunterACT")]
@@ -29,5 +29,5 @@ using System.Runtime.InteropServices;
 //      生成号
 //      修订号
 //
-[assembly: AssemblyVersion("1.0.4.5")]
-[assembly: AssemblyFileVersion("1.0.4.5")]
+[assembly: AssemblyVersion("1.2.2.0")]
+[assembly: AssemblyFileVersion("1.2.2.0")]

@@ -17,6 +17,9 @@ namespace FF14TreasureHunterACT
         private EventProcessor _processor;
         private Database _db;
         private StateTracker _state;
+        private VaultCollector _vaultCollector;
+        private VaultUploader _vaultUploader;
+        private RecommendationManager _recoMgr;
         private MapConfigManager _mapConfig;
         private RulesManager _rulesManager;
         private PredictionManager _predictionManager;
@@ -293,6 +296,216 @@ namespace FF14TreasureHunterACT
                 };
                 _mainPanel.SetMapConfig(_mapConfig);
                 _mainPanel.Bind(_db, _processor, _state, _segmentManager, _postnamazu, _costCalc, _financialMgr,_predictionManager);
+                // 推荐数据状态（打开建议开关时给用户一个明确的「有没有数据」反馈）
+                _mainPanel.RecoStatusProvider = () =>
+                {
+                    try { return _recoMgr != null ? _recoMgr.StatusText() : "推荐模块未初始化"; }
+                    catch { return ""; }
+                };
+
+                // ---------- 宝物库采集与上传（schema 2） ----------
+                // 无论是否已授权，都先创建好；实际是否采集由「用户同意 + 开关」决定，
+                // 这样用户在界面上勾选/取消时无需重启插件。
+                try
+                {
+                    VaultMapRegistry.Reload();
+                    _vaultUploader = new VaultUploader(ConfigManager.VaultPendingPath);
+                    _vaultCollector = new VaultCollector(_vaultUploader, _mainPanel.AppendLog);
+
+                    bool consent = ConfigManager.GetBool("vault.consent_given", false);
+                    bool collectOn = ConfigManager.GetBool("vault.collect_enabled", true);
+                    _vaultCollector.Enabled = consent && collectOn;
+
+                    if (!consent)
+                    {
+                        _mainPanel.AppendLog("[采集] 尚未同意贡献数据 —— 勾选「贡献挖宝数据并上传」后才会开始采集");
+                    }
+                    else if (!collectOn)
+                    {
+                        _mainPanel.AppendLog("[采集] 已在设置中关闭");
+                    }
+                    else
+                    {
+                        _mainPanel.AppendLog($"[采集] 已启用（地图表：{VaultMapRegistry.SourceNote}）");
+                    }
+
+                    // 界面开关 → 立即生效
+                    _mainPanel.ContributeChanged += enabled =>
+                    {
+                        try
+                        {
+                            if (_vaultCollector != null)
+                            {
+                                _vaultCollector.Enabled = enabled;
+                            }
+                            if (!enabled)
+                            {
+                                // 停止采集后，正在进行的任务按 interrupted 收尾
+                                try { _vaultCollector?.Shutdown(); } catch { }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            _mainPanel?.AppendLog("[采集] 切换失败：" + ex.Message);
+                        }
+                    };
+
+                    if (_vaultUploader.PendingCount > 0 && consent)
+                    {
+                        int n = _vaultUploader.PendingCount;
+                        _mainPanel.AppendLog($"[上传] 有待上传 {n} 条，后台重试中");
+                        System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                        {
+                            try { _vaultUploader.RetryPending(_mainPanel.AppendLog); } catch { }
+                        });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _mainPanel.AppendLog("[采集] 初始化失败：" + ex.Message);
+                }
+
+                // ---------- 推荐模块 ----------
+                try
+                {
+                    _recoMgr = new RecommendationManager(
+                        Path.Combine(ConfigManager.DataDir, "recommend_cache.json"),
+                        Path.Combine(ConfigManager.DataDir, "recommend_version.txt"),
+                        _mainPanel.AppendLog);
+
+                    if (!string.IsNullOrEmpty(SecretConfig.ClientKey))
+                    {
+                        System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                        {
+                            try
+                            {
+                                bool fresh = _recoMgr.Refresh(force: false);
+                                if (!fresh && _recoMgr.HasData)
+                                    _mainPanel.AppendLog("[建议] 使用本地缓存（版本 " + _recoMgr.Version + "）");
+                            }
+                            catch { }
+                        });
+                    }
+                    else
+                    {
+                        _mainPanel.AppendLog("[建议] 构建时未注入客户端密钥，推荐功能不可用");
+                    }
+
+                    if (_vaultCollector != null)
+                    {
+                        _vaultCollector.OnLayerReady += (layer, mapId, mapLabel) =>
+                        {
+                            try
+                            {
+                                if (!SuggestDoors()) return;
+                                if (_recoMgr == null || !_recoMgr.HasData) return;
+                                if (layer == null) return;
+
+                                string combo = _recoMgr.BuildComboKey(mapId, layer.Monsters, layer.Specials);
+                                var advice = _recoMgr.Query(mapId, layer.LayerNum, combo);
+                                _recoMgr.PushAdvice(_overlayServer, _postnamazu, _mainPanel.AppendLog,
+                                                    mapLabel, layer.LayerNum, advice, false);
+                            }
+                            catch (Exception ex)
+                            {
+                                _mainPanel.AppendLog("[建议] 生成失败：" + ex.Message);
+                            }
+                        };
+                    }
+                    // ---------- 盘子建议 ----------
+                    if (_vaultCollector != null)
+                    {
+                        // 提前判断：开宝箱（系统金币）/ 拿到物品后合并 0.8s 触发，
+                        // 时机在「启动魔法阵 / 操纵潜网巡梦」之前 —— 这样建议才有用。
+                        // 服务端还没有该组合样本时会明确说「数据不足」，而不是静默。
+                        _vaultCollector.OnPlatePreCheck += (layer, mapId, mapLabel) =>
+                        {
+                            try
+                            {
+                                if (!SuggestPlates()) return;
+                                if (_recoMgr == null || !_recoMgr.HasData) return;
+                                if (layer == null) return;
+
+                                string combo = _recoMgr.BuildPlateComboKey(mapId, layer.Monsters, layer.Specials, layer.Items);
+                                var advice = _recoMgr.QueryPlate(mapId, layer.LayerNum, combo);
+                                _recoMgr.PushAdvice(_overlayServer, _postnamazu, _mainPanel.AppendLog,
+                                                    mapLabel, layer.LayerNum, advice, true);
+                            }
+                            catch (Exception ex)
+                            {
+                                _mainPanel.AppendLog("[建议] 盘子提前判断失败：" + ex.Message);
+                            }
+                        };
+
+                        // 兜底：漏采（没抓到金币也没抓到物品）时，判定后再补一条
+                        _vaultCollector.OnPlateLayerReady += (layer, mapId, mapLabel) =>
+                        {
+                            try
+                            {
+                                if (layer != null && layer.PlatePreCheckFired) return;   // 判定前已推过
+                                if (!SuggestPlates()) return;
+                                if (_recoMgr == null || !_recoMgr.HasData) return;
+                                if (layer == null) return;
+
+                                string combo = _recoMgr.BuildPlateComboKey(mapId, layer.Monsters, layer.Specials, layer.Items);
+                                var advice = _recoMgr.QueryPlate(mapId, layer.LayerNum, combo);
+                                _recoMgr.PushAdvice(_overlayServer, _postnamazu, _mainPanel.AppendLog,
+                                                    mapLabel, layer.LayerNum, advice, true);
+                            }
+                            catch (Exception ex)
+                            {
+                                _mainPanel.AppendLog("[建议] 盘子生成失败：" + ex.Message);
+                            }
+                        };
+                    }
+
+                    // ---------- 推荐数据的刷新时机 ----------
+                    // 1) 开始新一趟挖宝时：数据超过 10 分钟就后台重拉（不阻塞采集）
+                    // 2) 自己上传成功后：标记过期，下一趟开始时必定重拉（看得到自己的贡献）
+                    if (_vaultCollector != null)
+                    {
+                        _vaultCollector.OnTaskStarted += (mapId, mapLabel) =>
+                        {
+                            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                            {
+                                try
+                                {
+                                    if (_recoMgr == null) return;
+                                    // 推荐数据同时用于「特殊怪白名单识别」，所以即使建议开关关着也要保持新鲜
+                                    if (string.IsNullOrEmpty(SecretConfig.ClientKey)) return;
+                                    if (!_recoMgr.NeedsRefresh(10)) return;
+                                    _recoMgr.RefreshAsync(true);
+                                }
+                                catch { }
+                            });
+                        };
+
+                        _vaultCollector.OnUploadCompleted += ok =>
+                        {
+                            try
+                            {
+                                if (ok && _recoMgr != null) _recoMgr.MarkStale();
+                            }
+                            catch { }
+                        };
+
+                        // 特殊怪识别：优先用服务端下发的白名单（后台维护，客户端不用改代码）
+                        _vaultCollector.SpecialNameCheck = (mapId, name) =>
+                        {
+                            try
+                            {
+                                if (_recoMgr == null) return false;
+                                return _recoMgr.IsSpecialName(mapId, name);
+                            }
+                            catch { return false; }
+                        };
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _mainPanel.AppendLog("[建议] 初始化失败：" + ex.Message);
+                }
+
                 // 每秒检查超时
                 _tickTimer = new Timer { Interval = 1000 };
                 _tickTimer.Tick += (s, e) => { try { _processor?.CheckPendingTimeouts(); } catch { } };
@@ -393,6 +606,24 @@ namespace FF14TreasureHunterACT
                     _overlayServer = new OverlayServer(overlayPort);
                     _overlayServer.Bind(_db, _processor, _state, _segmentManager, _mapConfig,
                                         _predictionManager, _rulesManager, htmlDirs, webDir);
+                    // 设置页的「宝物库采集」状态与重试按钮依赖这两个引用
+                    _overlayServer.BindVault(_vaultCollector, _vaultUploader);
+                    // 设置页日志出口 + 推荐数据状态（改开关能立刻生效、并看到真实状态）
+                    _overlayServer.LogSink = msg => _mainPanel?.AppendLog(msg);
+                    _overlayServer.RecoStatusProvider = () =>
+                    {
+                        var o = new Newtonsoft.Json.Linq.JObject();
+                        try
+                        {
+                            o["has_data"] = (_recoMgr != null && _recoMgr.HasData);
+                            o["version"] = _recoMgr != null ? (_recoMgr.Version ?? "") : "";
+                            o["age_minutes"] = _recoMgr != null ? _recoMgr.DataAgeMinutes : -1;
+                            o["last_error"] = _recoMgr != null ? (_recoMgr.LastError ?? "") : "";
+                            o["status_text"] = _recoMgr != null ? _recoMgr.StatusText() : "";
+                        }
+                        catch { }
+                        return o;
+                    };
                     _overlayServer.Start();
                     // 把预测通知转发到 OverlayServer
                     if (_processor != null)
@@ -456,6 +687,11 @@ namespace FF14TreasureHunterACT
         {
             try { ActGlobals.oFormActMain.OnLogLineRead -= OnLogLineRead; } catch { }
 
+            // 采集器收尾：有未完成的任务会按 plugin_unload 结束并上传
+            try { _vaultCollector?.Shutdown(); } catch { }
+            _vaultCollector = null;
+            _vaultUploader = null;
+
             try { if (_tickTimer != null) { _tickTimer.Stop(); _tickTimer.Dispose(); _tickTimer = null; } } catch { }
 
             try { _mainPanel?.StopTimers(); } catch { }
@@ -467,6 +703,20 @@ namespace FF14TreasureHunterACT
             try { _db?.Close(); } catch { }
 
             _statusLabel.Text = "挖宝会计插件已停止";
+        }
+
+        /// <summary>选门建议：主开关 + 选门子开关</summary>
+        private static bool SuggestDoors()
+        {
+            return ConfigManager.GetBool("vault.suggest_enabled", false)
+                && ConfigManager.GetBool("vault.suggest_door_enabled", true);
+        }
+
+        /// <summary>盘子建议：主开关 + 盘子子开关（默认关）</summary>
+        private static bool SuggestPlates()
+        {
+            return ConfigManager.GetBool("vault.suggest_enabled", false)
+                && ConfigManager.GetBool("vault.suggest_plate_enabled", false);
         }
 
         private void OnLogLineRead(bool isImport, LogLineEventArgs logInfo)
@@ -482,6 +732,16 @@ namespace FF14TreasureHunterACT
             catch (Exception ex)
             {
                 _mainPanel?.AppendLog("[错误] " + ex.Message);
+            }
+
+            // 宝物库采集（独立解析，不影响主链路）
+            try
+            {
+                _vaultCollector?.ProcessLine(logInfo.logLine);
+            }
+            catch (Exception ex)
+            {
+                _mainPanel?.AppendLog("[采集错误] " + ex.Message);
             }
         }
     }

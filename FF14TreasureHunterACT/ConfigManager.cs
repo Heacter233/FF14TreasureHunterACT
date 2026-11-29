@@ -313,6 +313,12 @@ namespace FF14TreasureHunterACT
 
         // ---------- 便捷属性 ----------
         public static string LogDirectory => GetString("act.log_directory", "");
+
+        /// <summary>宝物库地图注册表（可选，存在则覆盖内置表）</summary>
+        public static string TreasureMapsPath => Path.Combine(ConfigDir, "treasure_maps.json");
+
+        /// <summary>宝物库待上传队列</summary>
+        public static string VaultPendingPath => Path.Combine(DataDir, "vault_pending.json");
         public static double SalaryPerMap => GetDouble("salary.per_map", 0);
         public static double MapCost => GetDouble("salary.map_cost", 0);
         public static double ExtraCost => GetDouble("salary.extra_cost", 0);

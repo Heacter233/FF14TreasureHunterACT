@@ -75,3 +75,6 @@ FF14TreasureHunterACT/overlay.html
 # IIS 访问统计页 + 本地测试脚本：依赖 IIS/PHP，与插件技术栈无关，
 # 且含本机部署路径，故不纳入公开仓库。
 _deploy/
+
+# 私有密钥与构建产物
+private/

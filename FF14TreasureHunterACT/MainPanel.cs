@@ -21,6 +21,18 @@ namespace FF14TreasureHunterACT
         private CheckBox _chkDebugLog;
         private CheckBox _chkSingleMode;
         private CheckBox _chkAutoDetectParty;
+        private CheckBox _chkContribute;          // 贡献挖宝数据并上传
+        private CheckBox _chkSuggest;             // 使用大数据提供建议（功能待实现）
+        private Timer _consentBlinkTimer;         // 未决定时让复选框闪烁提示
+        private bool _consentBlinkOn = false;
+        private bool _suppressContributeSave = false;
+        private bool _suppressSuggestSave = false;
+
+        /// <summary>推荐数据状态文本供应器（Plugin 注入）：用于打开建议开关时给出「版本/多久前/失败原因」</summary>
+        public Func<string> RecoStatusProvider;
+
+        /// <summary>贡献开关变化（true=开启采集与上传）</summary>
+        public event Action<bool> ContributeChanged;
         private bool _suppressSingleModeSave = false;
         // 成本参数快照跟踪（检测变化 → 用旧值存档）
         private int _lastCalcWorkers = -1;
@@ -179,6 +191,66 @@ namespace FF14TreasureHunterACT
                 try { RefreshStats(); } catch { }
             };
             // 初始状态应用
+            // ---------- 贡献挖宝数据并上传 ----------
+            bool consentGiven = ConfigManager.GetBool("vault.consent_given", false);
+            bool collectOn = consentGiven && ConfigManager.GetBool("vault.collect_enabled", true)
+                                          && ConfigManager.GetBool("vault.upload_enabled", true);
+            bool prompted   = ConfigManager.GetBool("vault.consent_prompted", false);
+
+            _chkContribute = new CheckBox
+            {
+                Text = "贡献挖宝数据并上传",
+                Location = new Point(106, 74),
+                Size = new Size(186, 22),
+                TextAlign = ContentAlignment.MiddleLeft,
+                Checked = collectOn
+            };
+            _chkContribute.CheckedChanged += OnContributeCheckedChanged;
+
+            // ---------- 使用大数据提供建议（主开关） ----------
+            _chkSuggest = new CheckBox
+            {
+                Text = "使用大数据提供建议",
+                Location = new Point(106, 96),
+                Size = new Size(186, 22),
+                TextAlign = ContentAlignment.MiddleLeft,
+                Enabled = collectOn,
+                Checked = collectOn && ConfigManager.GetBool("vault.suggest_enabled", false)
+            };
+            _chkSuggest.CheckedChanged += (s, e) =>
+            {
+                if (_suppressSuggestSave) return;   // 程序同步配置时不回写、不刷日志
+                if (!_chkContribute.Checked) return;
+                ConfigManager.Set("vault.suggest_enabled", _chkSuggest.Checked);
+                if (_chkSuggest.Checked)
+                {
+                    AppendLog("[建议] 已开启大数据建议（每层拿到钥匙后推选门建议；盘子层开宝箱后推盘子建议）");
+                    AppendLog("[建议] " + (string.IsNullOrEmpty(RecoStatus()) ? "推荐数据状态未知" : RecoStatus()));
+                }
+                else
+                {
+                    AppendLog("[建议] 已关闭大数据建议（不再推送，但仍会后台更新推荐数据）");
+                }
+            };
+
+            var tip = new ToolTip();
+            tip.SetToolTip(_chkContribute, "开启后记录宝物库每层的怪物 / 战利品 / 选门结果，并在每趟结束后匿名上传");
+            tip.SetToolTip(_chkSuggest, "根据服务器上的大数据，在你选门或开盘子之前推一条建议（数据不足时会明确提示）");
+
+            // 没做过决定 → 闪烁提示用户来看一眼
+            if (!prompted)
+            {
+                _consentBlinkTimer = new Timer { Interval = 700 };
+                _consentBlinkTimer.Tick += (s, e) =>
+                {
+                    _consentBlinkOn = !_consentBlinkOn;
+                    _chkContribute.ForeColor = _consentBlinkOn
+                        ? Color.FromArgb(196, 112, 24)
+                        : Color.FromArgb(96, 96, 96);
+                };
+                _consentBlinkTimer.Start();
+            }
+
             _chkSingleMode.Enabled = !_chkAutoDetectParty.Checked;
 
             topPanel.Controls.Add(_lblRunLabel);
@@ -186,6 +258,7 @@ namespace FF14TreasureHunterACT
             topPanel.Controls.Add(_chkShowPlayer);
             topPanel.Controls.Add(_chkSingleMode);
             topPanel.Controls.Add(_chkAutoDetectParty);   // ★ 新增
+            // 贡献 / 建议 两个开关已移到右侧按钮区（「手机查看」右边），见 btnPanel
             topPanel.Controls.Add(_lblParty);
             topPanel.Controls.Add(_lblMap);
             topPanel.Controls.Add(_lblPlayer);
@@ -516,7 +589,7 @@ namespace FF14TreasureHunterACT
             };
 
             // ---------- (2,0) 按钮区 + HTML 版本 ----------
-            var btnPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(4), Height = 200 };
+            var btnPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(4), Height = 200, AutoScroll = true };
 
             var btnSendTell = new Button { Text = "默语发送", Location = new Point(0, 4), Size = new Size(80, 30) };
             btnSendTell.Click += (s, e) => DoSendSummary("tell");
@@ -539,14 +612,14 @@ namespace FF14TreasureHunterACT
             var lblHtmlTitle = new Label
             {
                 Text = "HTML 版本：",
-                Location = new Point(0, 136),
+                Location = new Point(0, 156),
                 Size = new Size(80, 22),
                 TextAlign = ContentAlignment.MiddleLeft
             };
             _lblHtmlVersion = new Label
             {
                 Text = "加载中...",
-                Location = new Point(82, 136),
+                Location = new Point(82, 156),
                 Size = new Size(130, 22),
                 TextAlign = ContentAlignment.MiddleLeft,
                 Font = new Font("Microsoft YaHei", 9F)
@@ -554,7 +627,7 @@ namespace FF14TreasureHunterACT
             _btnHtmlUpdate = new Button
             {
                 Text = "检查更新",
-                Location = new Point(216, 135),
+                Location = new Point(216, 155),
                 Size = new Size(80, 24),
                 Enabled = false
             };
@@ -571,14 +644,14 @@ namespace FF14TreasureHunterACT
             var lblDataTitle = new Label
             {
                 Text = "数据版本：",
-                Location = new Point(0, 164),
+                Location = new Point(0, 184),
                 Size = new Size(80, 22),
                 TextAlign = ContentAlignment.MiddleLeft
             };
             _lblDataVersion = new Label
             {
                 Text = "加载中...",
-                Location = new Point(82, 164),
+                Location = new Point(82, 184),
                 Size = new Size(130, 22),
                 TextAlign = ContentAlignment.MiddleLeft,
                 Font = new Font("Microsoft YaHei", 9F)
@@ -586,7 +659,7 @@ namespace FF14TreasureHunterACT
             _btnDataCheck = new Button
             {
                 Text = "检查",
-                Location = new Point(216, 163),
+                Location = new Point(216, 183),
                 Size = new Size(38, 24),
                 Enabled = false
             };
@@ -598,7 +671,7 @@ namespace FF14TreasureHunterACT
             _btnDataMerge = new Button
             {
                 Text = "合并",
-                Location = new Point(258, 163),
+                Location = new Point(258, 183),
                 Size = new Size(38, 24),
                 Enabled = false
             };
@@ -634,14 +707,14 @@ namespace FF14TreasureHunterACT
             var lblPlugTitle = new Label
             {
                 Text = "插件版本：",
-                Location = new Point(0, 108),
+                Location = new Point(0, 128),
                 Size = new Size(80, 22),
                 TextAlign = ContentAlignment.MiddleLeft
             };
             _lblPluginVersion = new Label
             {
                 Text = "加载中...",
-                Location = new Point(82, 108),
+                Location = new Point(82, 128),
                 Size = new Size(130, 22),
                 TextAlign = ContentAlignment.MiddleLeft,
                 Font = new Font("Microsoft YaHei", 9F)
@@ -649,7 +722,7 @@ namespace FF14TreasureHunterACT
             _btnPluginUpdate = new Button
             {
                 Text = "检查",
-                Location = new Point(216, 107),
+                Location = new Point(216, 127),
                 Size = new Size(80, 24),
                 Enabled = false
             };
@@ -717,6 +790,9 @@ namespace FF14TreasureHunterACT
             btnPanel.Controls.Add(_btnDataCheck);
             btnPanel.Controls.Add(_btnDataMerge);
             btnPanel.Controls.Add(btnMobile);
+            // 贡献 / 建议 两个开关：放在「手机查看」右侧
+            btnPanel.Controls.Add(_chkContribute);
+            btnPanel.Controls.Add(_chkSuggest);
             btnPanel.Controls.Add(lblPlugTitle);
             btnPanel.Controls.Add(_lblPluginVersion);
             btnPanel.Controls.Add(_btnPluginUpdate);
@@ -858,6 +934,52 @@ namespace FF14TreasureHunterACT
         private void RefreshStats()
         {
             if (_db == null || _state == null || _processor == null) return;
+
+            // ========== 设置页改过开关 → 主面板复选框跟随（两边状态保持一致） ==========
+            try
+            {
+                if (_chkContribute != null && !_suppressContributeSave)
+                {
+                    bool want = ConfigManager.GetBool("vault.consent_given", false)
+                             && ConfigManager.GetBool("vault.collect_enabled", true)
+                             && ConfigManager.GetBool("vault.upload_enabled", true);
+                    if (_chkContribute.Checked != want)
+                    {
+                        _suppressContributeSave = true;
+                        _chkContribute.Checked = want;
+                        _suppressContributeSave = false;
+
+                        if (_chkSuggest != null)
+                        {
+                            _chkSuggest.Enabled = want;
+                            if (!want && _chkSuggest.Checked)
+                            {
+                                _suppressSuggestSave = true;
+                                _chkSuggest.Checked = false;
+                                _suppressSuggestSave = false;
+                                ConfigManager.Set("vault.suggest_enabled", false);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // ========== 设置页改过「使用大数据提供建议」→ 主面板复选框跟随 ==========
+            try
+            {
+                if (_chkSuggest != null && _chkSuggest.Enabled && !_suppressSuggestSave)
+                {
+                    bool want = ConfigManager.GetBool("vault.suggest_enabled", false);
+                    if (_chkSuggest.Checked != want)
+                    {
+                        _suppressSuggestSave = true;
+                        _chkSuggest.Checked = want;
+                        _suppressSuggestSave = false;
+                    }
+                }
+            }
+            catch { }
 
             // ========== 成本盈亏计算（每次刷新前重新计算并写入数据库） ==========
             try
@@ -1737,7 +1859,108 @@ namespace FF14TreasureHunterACT
             return defaultValue;
         }
 
+        /// <summary>当前推荐数据状态（未注入时返回空串）</summary>
+        private string RecoStatus()
+        {
+            try { return RecoStatusProvider != null ? (RecoStatusProvider() ?? "") : ""; }
+            catch { return ""; }
+        }
+
         // ============ 日志输出 ============
+        /// <summary>停止授权提示闪烁</summary>
+        private void StopConsentBlink()
+        {
+            try
+            {
+                if (_consentBlinkTimer != null)
+                {
+                    _consentBlinkTimer.Stop();
+                    _consentBlinkTimer.Dispose();
+                    _consentBlinkTimer = null;
+                }
+            }
+            catch { }
+            if (_chkContribute != null) _chkContribute.ForeColor = SystemColors.ControlText;
+        }
+
+        /// <summary>
+        /// 贡献开关变化：未授权时先弹窗口，授权后才真正开启采集与上传。
+        /// </summary>
+        private void OnContributeCheckedChanged(object sender, EventArgs e)
+        {
+            if (_suppressContributeSave) return;
+
+            bool want = _chkContribute.Checked;
+            bool consent = ConfigManager.GetBool("vault.consent_given", false);
+
+            // 首次开启 → 必须先同意
+            if (want && !consent)
+            {
+                _suppressContributeSave = true;
+                _chkContribute.Checked = false;   // 先回退，等用户决定
+                _suppressContributeSave = false;
+
+                using (var dlg = new ConsentForm(ConfigManager.GetString("vault.nickname", "")))
+                {
+                    DialogResult r;
+                    try { r = dlg.ShowDialog(FindForm()); }
+                    catch { r = DialogResult.Cancel; }
+
+                    if (r == DialogResult.OK)
+                    {
+                        ConfigManager.Set("vault.consent_given", true);
+                        ConfigManager.Set("vault.consent_prompted", true);
+                        ConfigManager.Set("vault.collect_enabled", true);
+                        ConfigManager.Set("vault.upload_enabled", true);
+                        ConfigManager.Set("vault.nickname", dlg.Nickname);
+
+                        StopConsentBlink();
+
+                        _suppressContributeSave = true;
+                        _chkContribute.Checked = true;
+                        _suppressContributeSave = false;
+
+                        if (_chkSuggest != null) _chkSuggest.Enabled = true;
+
+                        AppendLog("[采集] 已同意贡献数据 → 采集与上传已开启（昵称：" + dlg.Nickname + "）");
+                        var h1 = ContributeChanged;
+                        if (h1 != null) { try { h1(true); } catch { } }
+                    }
+                    else
+                    {
+                        ConfigManager.Set("vault.consent_prompted", true);
+                        StopConsentBlink();
+                        if (_chkSuggest != null) _chkSuggest.Enabled = false;
+
+                        AppendLog("[采集] 已拒绝贡献数据 → 不采集、不上传（随时可再次勾选）");
+                        var h2 = ContributeChanged;
+                        if (h2 != null) { try { h2(false); } catch { } }
+                    }
+                }
+                return;
+            }
+
+            // 已授权后的开/关
+            ConfigManager.Set("vault.collect_enabled", want);
+            ConfigManager.Set("vault.upload_enabled", want);
+
+            if (_chkSuggest != null)
+            {
+                _chkSuggest.Enabled = want;
+                if (!want && _chkSuggest.Checked)
+                {
+                    _chkSuggest.Checked = false;   // 关闭贡献时一并关掉建议
+                }
+            }
+
+            AppendLog(want
+                ? "[采集] 已开启贡献数据（采集 + 上传）"
+                : "[采集] 已停止贡献数据（不采集、不上传）");
+
+            var h3 = ContributeChanged;
+            if (h3 != null) { try { h3(want); } catch { } }
+        }
+
         public void AppendLog(string msg)
         {
             if (_txtLog == null) return;

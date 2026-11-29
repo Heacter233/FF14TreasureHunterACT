@@ -1,0 +1,1107 @@
+// VaultCollector.cs
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using System.Threading;
+using Newtonsoft.Json.Linq;
+
+namespace FF14TreasureHunterACT
+{
+    /// <summary>一层的数据</summary>
+    public class VaultLayer
+    {
+        public int LayerNum;
+        public string Monster;          // 代表怪物（兼容旧字段）
+        public string MonsterId;
+        public List<string> Monsters = new List<string>();   // 本层出现的普通怪（去重）
+        public Dictionary<string, int> Specials = new Dictionary<string, int>(StringComparer.Ordinal);
+        public List<string> Items = new List<string>();
+        public string DoorChosen;
+        public string DoorResult;      // success / fail / unknown / null
+        public bool DoorGuaranteed;
+        public string DoorTime;
+
+        // ---------- 盘子玩法 ----------
+        public bool PlateOpened;        // 本层是否开过盘子
+        public string PlateResult;      // success / fail / unknown
+        public string PlateRuleId;      // 判定所用规则
+        public bool PlatePreCheckFired; // 本次尝试是否已经提前推过建议（判定前）
+    }
+
+    /// <summary>一次挖宝任务</summary>
+    public class VaultTask
+    {
+        public string MapId = "";
+        public string ZoneName = "";
+        public string Mode = "door";
+        public int DoorCount;
+        public string StartTime;
+        public string EndTime;
+        public string EndReason = "";
+        public List<VaultLayer> Layers = new List<VaultLayer>();
+    }
+
+    /// <summary>
+    /// 宝物库数据采集器（schema 2，选门玩法）。
+    ///
+    /// 为什么是自包含解析：
+    /// 采集需要 261 / 273 / 08B9 等消息，现有 LogParser 不处理这些；
+    /// 独立解析可以避免改动主链路，风险最小。
+    ///
+    /// 限制（本版本）：
+    ///   - 只采集 mode=door 的图；盘子玩法暂不支持（避免上传无意义数据）
+    ///   - 方向判定依赖 261 的 PosX；拿不到时为 null（服务端接受空门名）
+    ///   - 特殊怪名单为全局固定表，后续可配置
+    /// </summary>
+    public class VaultCollector
+    {
+        private static readonly Regex LineRegex = new Regex(
+            @"^\[(\d{2}:\d{2}:\d{2}\.\d{3})\]\s+(\S+)\s+(.*)$", RegexOptions.Compiled);
+
+        private const int DoorWaitTimeoutMs = 60000;
+        private const int DoorResultTimeoutMs = 15000;
+        private const int ItemDedupeMs = 2500;
+        // 盘子提前判断：开宝箱后等物品报完再推（合并窗口）
+        private const int PlatePreCheckDelayMs = 800;
+
+        // 「获得了 X 金币」——盘子层开宝箱的系统金币
+        private static readonly Regex GoldRegex =
+            new Regex(@"获得了?\s*([\d,]+)\s*金币", RegexOptions.Compiled);
+
+        private static readonly HashSet<string> SpecialMonsters = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "强欲陷阱", "艾卜哈拉木", "运河王后", "鲶鱼精盗贼"
+        };
+
+        /// <summary>
+        /// 额外特殊怪判断（由插件注入：查服务端下发的白名单）。
+        /// 内置表只覆盖运河系的老四个名字；水城等新图的特殊怪（阿尔戈斯 / 哥布林寻宝猎人…）
+        /// 必须靠后台维护的白名单来认，否则会被当成普通怪传上去、网页看不到。
+        /// 参数：mapId, name
+        /// </summary>
+        public Func<string, string, bool> SpecialNameCheck;
+
+        private readonly object _lock = new object();
+        private readonly VaultUploader _uploader;
+        private readonly Action<string> _log;
+
+        private VaultTask _task;
+        private VaultLayer _layer;
+        private int _currentLayer;
+        private VaultZone _zone;
+
+        // 选门阶段
+        private bool _doorWaiting;
+        private bool _doorPending;
+        private string _pendingDirection;
+        private string _glowDirection;
+        private string _lastKeyTime;
+        private Timer _doorTimer;
+        private Timer _resultTimer;
+        private Timer _platePreTimer;
+        private VaultLayer _platePreTarget;
+
+        // 本层是否还在收集怪物（拿到钥匙后停止）
+        private bool _acceptMonsters = true;
+
+        // 门坐标（entityId → PosX）
+        private readonly Dictionary<string, double> _coords =
+            new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
+        // 物品去重
+        private readonly Dictionary<string, DateTime> _recentItems =
+            new Dictionary<string, DateTime>(StringComparer.Ordinal);
+
+        // 战利品口径（任务开始时刷新）
+        private bool _lootSoloMode;
+        private static HashSet<string> _lootBlacklist = new HashSet<string>(StringComparer.Ordinal);
+        private static readonly object _lootBlacklistLock = new object();
+
+        public volatile bool Enabled = true;
+
+        /// <summary>拿到钥匙时触发：本层数据已齐（怪物集合 / 特殊怪 / 物品），可用于推荐</summary>
+        public event Action<VaultLayer, string, string> OnLayerReady;   // layer, mapId, mapLabel
+        /// <summary>盘子层结果确定时触发（本层怪物 / 物品 / 是否下去 已齐）</summary>
+        public event Action<VaultLayer, string, string> OnPlateLayerReady;
+        /// <summary>
+        /// 盘子提前判断：本层开宝箱（系统金币）/ 拿到物品后合并 0.8s 触发一次（每层每次尝试一次），
+        /// 时机在「启动魔法阵 / 操纵潜网巡梦」之前。供推荐模块提前给建议。
+        /// </summary>
+        public event Action<VaultLayer, string, string> OnPlatePreCheck;
+
+        /// <summary>新任务开始采集时触发（可挂后台刷新推荐数据；回调里不要做耗时操作）</summary>
+        public event Action<string, string> OnTaskStarted;              // mapId, mapLabel
+
+        /// <summary>一趟任务上传完成时触发（true=服务端已接收；false=失败或未发送）</summary>
+        public event Action<bool> OnUploadCompleted;
+
+        public VaultCollector(VaultUploader uploader, Action<string> log)
+        {
+            _uploader = uploader;
+            _log = log;
+        }
+
+        /// <summary>当前是否在记录中（供 UI 显示）</summary>
+        public bool IsCollecting
+        {
+            get { lock (_lock) { return _task != null; } }
+        }
+
+        /// <summary>当前地图标识（供 UI 显示）</summary>
+        public string CurrentMapId
+        {
+            get { lock (_lock) { return _task != null ? _task.MapId : ""; } }
+        }
+
+        /// <summary>当前层号（供 UI 显示）</summary>
+        public int CurrentLayer
+        {
+            get { lock (_lock) { return _task != null ? _currentLayer : 0; } }
+        }
+
+        // ============================================================
+        // 入口
+        // ============================================================
+
+        public void ProcessLine(string rawLine)
+        {
+            if (!Enabled || string.IsNullOrEmpty(rawLine)) return;
+
+            Match m;
+            try { m = LineRegex.Match(rawLine); }
+            catch { return; }
+            if (!m.Success) return;
+
+            string timeStr = m.Groups[1].Value;
+            string logType = m.Groups[2].Value;
+            string payload = m.Groups[3].Value.Trim();
+
+            try
+            {
+                switch (logType)
+                {
+                    case "ChatLog": HandleChat(payload, timeStr); break;
+                    case "ChangeMap": HandleChangeMap(payload); break;
+                    case "AddCombatant": HandleAddCombatant(payload); break;
+                    case "261": Handle261(payload); break;
+                    case "273": Handle273(payload); break;
+                }
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke("[采集异常] " + ex.Message);
+            }
+        }
+
+        // ============================================================
+        // 区域 / 任务
+        // ============================================================
+
+        private void HandleChangeMap(string payload)
+        {
+            // 28:1059:区域:副本名:
+            var parts = payload.Split(':');
+            if (parts.Length < 4) return;
+            string zone = parts[3];
+
+            var def = VaultMapRegistry.Find(zone);
+
+            lock (_lock)
+            {
+                if (def == null)
+                {
+                    // 离开宝物库或未收录区域
+                    if (_task != null)
+                    {
+                        _log?.Invoke("[采集] 离开宝物库（" + zone + "），结束当前记录");
+                        EndTaskLocked("leave");
+                    }
+                    return;
+                }
+
+                // 盘子和选门都采集；判定规则由注册表内置（不可改）
+
+                if (_task != null && _task.ZoneName == zone) return;   // 同区域重复上报
+
+                if (_task != null) EndTaskLocked("interrupted");
+
+                StartTaskLocked(def);
+            }
+        }
+
+        private void StartTaskLocked(VaultZone def)
+        {
+            CancelTimersLocked();
+            ResetDoorFieldsLocked();
+
+            // 战利品口径：单人模式收全部（去黑名单），队伍模式只收队伍 R 点
+            _lootSoloMode = ConfigManager.GetBool("detection.single_player_mode", false);
+            ReloadLootBlacklist();
+
+            // 新任务清空物品去重缓存（避免上一趟的同名物品把这一趟吃掉）
+            _recentItems.Clear();
+
+            _zone = def;
+            _task = new VaultTask
+            {
+                MapId = def.MapId,
+                ZoneName = def.Zone,
+                Mode = def.Mode,
+                DoorCount = def.DoorCount,
+                StartTime = NowIso()
+            };
+            _currentLayer = 1;
+            _layer = new VaultLayer { LayerNum = 1 };
+            _acceptMonsters = true;
+            _coords.Clear();
+
+            _log?.Invoke("[采集] 开始记录 " + def.Label + "（" + def.MapId + "，"
+                         + def.DoorCount + " 门）第 1 层");
+
+            // 通知外部「新一趟开始」：回调必须极轻（只做判断 + 丢线程池）
+            var started = OnTaskStarted;
+            if (started != null)
+            {
+                try { started(def.MapId, def.Label); } catch { }
+            }
+        }
+
+        private void NotifyUploadCompleted(bool ok)
+        {
+            var h = OnUploadCompleted;
+            if (h != null)
+            {
+                try { h(ok); } catch { }
+            }
+        }
+
+        private void EndTaskLocked(string reason)
+        {
+            if (_task == null) return;
+
+            if (_layer != null)
+            {
+                _task.Layers.Add(_layer);
+                _layer = null;
+            }
+
+            _task.EndTime = NowIso();
+            _task.EndReason = reason;
+
+            var finished = _task;
+            _task = null;
+            _currentLayer = 0;
+            _zone = null;
+            CancelTimersLocked();
+            ResetDoorFieldsLocked();
+            _coords.Clear();
+
+            _log?.Invoke("[采集] 结束记录：" + ReasonText(reason) + "，共 " + finished.Layers.Count + " 层");
+
+            // 无有效层的任务不上传（避免脏数据）
+            bool hasContent = false;
+            foreach (var l in finished.Layers)
+            {
+                if (!string.IsNullOrEmpty(l.Monster) || l.Monsters.Count > 0 || l.Items.Count > 0 ||
+                    l.Specials.Count > 0 || !string.IsNullOrEmpty(l.DoorChosen))
+                {
+                    hasContent = true;
+                    break;
+                }
+            }
+            if (!hasContent)
+            {
+                _log?.Invoke("[采集] 无有效内容，跳过上传");
+                return;
+            }
+
+            // 上传开关（关掉时只采集不发送，便于排查）
+            if (!ConfigManager.GetBool("vault.upload_enabled", true))
+            {
+                _log?.Invoke("[采集] 上传已在设置中关闭，本趟数据未发送");
+                return;
+            }
+
+            // 未明确同意贡献数据 → 绝不上传（双保险，界面与配置都改不动它）
+            if (!ConfigManager.GetBool("vault.consent_given", false))
+            {
+                _log?.Invoke("[采集] 未同意贡献数据，本趟数据未上传");
+                return;
+            }
+
+            try
+            {
+                string json = BuildJson(finished);
+                var r = _uploader.Upload(json);
+                if (r.Ok)
+                {
+                    _log?.Invoke(r.Duplicate
+                        ? "[上传] 服务端已有相同记录（duplicate）"
+                        : "[上传] 成功（" + finished.MapId + "，" + finished.Layers.Count + " 层）");
+                }
+                else
+                {
+                    _log?.Invoke("[上传] 失败（HTTP " + r.Status + "）：" + Shorten(r.Message, 80)
+                                 + "，已加入待上传队列");
+                }
+                NotifyUploadCompleted(r.Ok);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke("[上传] 异常：" + ex.Message);
+                NotifyUploadCompleted(false);
+            }
+        }
+
+        private static string ReasonText(string r)
+        {
+            switch (r)
+            {
+                case "bottom": return "下底出图";
+                case "finish": return "任务结束";
+                case "leave": return "离开宝物库";
+                case "interrupted": return "新任务打断";
+                default: return r ?? "-";
+            }
+        }
+
+        // ============================================================
+        // 聊天消息
+        // ============================================================
+
+        private void HandleChat(string payload, string timeStr)
+        {
+            var parts = payload.Split(new[] { ':' }, 4);
+            if (parts.Length < 3) return;
+
+            string typeCode = parts[1];
+            string content = parts.Length > 3 ? parts[3] : "";
+
+            lock (_lock)
+            {
+                if (_task == null) return;
+
+                // ---- 任务结束 ----
+                if (content.IndexOf("最终闸区的封锁解除了", StringComparison.Ordinal) >= 0)
+                {
+                    EndTaskLocked("bottom");
+                    return;
+                }
+                if (content.IndexOf("任务结束了", StringComparison.Ordinal) >= 0)
+                {
+                    EndTaskLocked("finish");
+                    return;
+                }
+
+                // ---- 盘子：开宝箱（系统金币）→ 提前判断 ----
+                // 时机：拿到本层物品之后、「启动魔法阵 / 操纵潜网巡梦」之前。
+                // 真正推送由合并定时器在 0.8s 后统一做，避免物品还没报完就开始查。
+                if (_task.Mode == "plate" && content.IndexOf("金币", StringComparison.Ordinal) >= 0 &&
+                    GoldRegex.IsMatch(content))
+                {
+                    SchedulePlatePreCheckLocked();
+                }
+
+                // ---- 盘子：开阵（规则内置）----
+                if (_task.Mode == "plate" && _zone != null)
+                {
+                    bool typeOk = typeCode.Equals(_zone.PrepType, StringComparison.OrdinalIgnoreCase);
+                    bool kwOk = !string.IsNullOrEmpty(_zone.PrepKeywords)
+                                && content.IndexOf(_zone.PrepKeywords, StringComparison.Ordinal) >= 0;
+                    if (typeOk && kwOk)
+                    {
+                        if (_layer != null && !_layer.PlateOpened)
+                        {
+                            _layer.PlateOpened = true;
+                            _layer.PlateRuleId = _zone.RuleId;
+                            _log?.Invoke("[采集] 第" + _currentLayer + "层开盘子（规则 " + _zone.RuleName + "），等待判定");
+
+                            // 已经开阵：判定马上就来，提前判断不能等 0.8s，尽快推
+                            if (!_layer.PlatePreCheckFired) SchedulePlatePreCheckLocked(80);
+                        }
+                        return;
+                    }
+                }
+
+                // ---- 拿到钥匙 ----
+                if (content.IndexOf("获得了宝物库的钥匙", StringComparison.Ordinal) >= 0)
+                {
+                    OnKeyObtainedLocked();
+                    return;
+                }
+
+                // ---- 保送门（0839 含左/中/右）----
+                if (typeCode.Equals("0839", StringComparison.OrdinalIgnoreCase))
+                {
+                    string dir = null;
+                    if (content.IndexOf("左侧", StringComparison.Ordinal) >= 0) dir = "左";
+                    else if (content.IndexOf("右侧", StringComparison.Ordinal) >= 0) dir = "右";
+                    else if (content.IndexOf("中间", StringComparison.Ordinal) >= 0) dir = "中";
+
+                    if (dir != null && _doorWaiting)
+                    {
+                        _glowDirection = dir;
+                        _log?.Invoke("[采集] 第" + _currentLayer + "层保送门：" + dir);
+                        FinalizeLayerLocked(dir, "success", true);
+                        return;
+                    }
+                }
+
+                // ---- 开门结果（08B9）----
+                if (typeCode.Equals("08B9", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_doorPending && content.IndexOf("打开了通往", StringComparison.Ordinal) >= 0)
+                    {
+                        CancelResultTimerLocked();
+                        FinalizeLayerLocked(_pendingDirection, "success", false);
+                    }
+                    return;
+                }
+
+                // ---- 战利品 ----
+                // 队伍模式：只认 0039（队伍 ROLL 点获得的贵重品）
+                // 单人模式：0039 / 083E 都认，但过滤黑名单里的大批量物品
+                if (typeCode.Equals("0039", StringComparison.OrdinalIgnoreCase) ||
+                    typeCode.Equals("083E", StringComparison.OrdinalIgnoreCase))
+                {
+                    HandleLootLocked(content, typeCode, timeStr);
+                }
+            }
+        }
+
+        private void HandleLootLocked(string content, string typeCode, string timeStr)
+        {
+            bool isPartyLoot = typeCode.Equals("0039", StringComparison.OrdinalIgnoreCase);
+
+            // 队伍模式只收 0039（队伍 R 点贵重品）；单人模式两者都收
+            if (!_lootSoloMode && !isPartyLoot) return;
+
+            string item = ExtractItemName(content);
+            if (string.IsNullOrEmpty(item)) return;
+
+            // 黑名单：魔晶石 / 之晶簇 / 之水晶 / 之碎晶 这类大批量物品
+            if (IsBlacklisted(item))
+            {
+                _log?.Invoke("[采集] 跳过黑名单物品：" + item);
+                return;
+            }
+
+            // 去重（同一物品短时间内重复上报）
+            DateTime last;
+            if (_recentItems.TryGetValue(item, out last) &&
+                (DateTime.UtcNow - last).TotalMilliseconds < ItemDedupeMs)
+                return;
+            _recentItems[item] = DateTime.UtcNow;
+
+            if (_layer == null) return;
+            if (_layer.Items.Contains(item)) return;
+
+            _layer.Items.Add(item);
+            _log?.Invoke("[采集] 第" + _currentLayer + "层战利品：" + item);
+
+            // 盘子层：物品也是提前判断的输入，合并后一起推
+            if (_task != null && _task.Mode == "plate") SchedulePlatePreCheckLocked();
+        }
+
+        /// <summary>物品名是否命中黑名单关键词</summary>
+        private static bool IsBlacklisted(string item)
+        {
+            if (string.IsNullOrEmpty(item) || _lootBlacklist.Count == 0) return false;
+            foreach (var kw in _lootBlacklist)
+            {
+                if (kw.Length > 0 && item.IndexOf(kw, StringComparison.Ordinal) >= 0) return true;
+            }
+            return false;
+        }
+
+        /// <summary>从配置读取黑名单关键词（任务开始时刷新）</summary>
+        private static void ReloadLootBlacklist()
+        {
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                foreach (var s in ConfigManager.GetStringList("vault.loot_blacklist"))
+                {
+                    if (!string.IsNullOrWhiteSpace(s)) set.Add(s.Trim());
+                }
+            }
+            catch { }
+
+            // 配置缺失时用内置默认（与 ConfigDefaults 保持一致）
+            if (set.Count == 0)
+            {
+                set.Add("魔晶石");
+                set.Add("之晶簇");
+                set.Add("之水晶");
+                set.Add("之碎晶");
+            }
+
+            lock (_lootBlacklistLock)
+            {
+                _lootBlacklist = set;
+            }
+        }
+
+        private static string ExtractItemName(string content)
+        {
+            string raw = ExtractItemNameRaw(content);
+            return StripCountSuffix(raw);
+        }
+
+        /// <summary>去掉「×2」「x12」「＊3」这类数量后缀</summary>
+        private static string StripCountSuffix(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s;
+            string r = s.Trim();
+            // ×N / xN / XN / *N / ＊N，允许前缀空格
+            var m = Regex.Match(r, @"[\u00D7\uFF58\uFF38xX*\uFF0A]\s*(\d+)\s*$");
+            if (m.Success)
+            {
+                r = r.Substring(0, m.Index).Trim();
+            }
+            return r;
+        }
+
+        private static string ExtractItemNameRaw(string content)
+        {
+            // 单人：获得了新的战利品XXX。
+            const string selfPrefix = "获得了新的战利品";
+            if (content.StartsWith(selfPrefix, StringComparison.Ordinal))
+            {
+                string s = content.Substring(selfPrefix.Length).Trim().TrimEnd('。', '.');
+                return StripIcons(s);
+            }
+
+            // 通用：获得了“XXX”×N
+            var m = Regex.Match(content, "获得了[\u201C\u201D\u300C\u300D](.+?)[\u201C\u201D\u300C\u300D]");
+            if (m.Success) return StripIcons(m.Groups[1].Value.Trim());
+
+            return null;
+        }
+
+        private static string StripIcons(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return Regex.Replace(s, @"[\uE000-\uF8FF]", "").Trim();
+        }
+
+        // ============================================================
+        // 怪物
+        // ============================================================
+
+        private void HandleAddCombatant(string payload)
+        {
+            // 03:实体ID:名称:job:level:ownerId:world:...:HP:...
+            //   玩家   : id=1xxxxxxx, job≠00, ownerId=0000, world 有值
+            //   怪物   : id=4xxxxxxx, job=00,   ownerId=0000, world=00
+            //   召唤兽 : id=4xxxxxxx, job=00,   ownerId≠0000（非零＝有主人）
+            var parts = payload.Split(':');
+            if (parts.Length < 3) return;
+
+            string entityId = parts[1];
+            string name = StripIcons(parts[2]);
+            if (string.IsNullOrEmpty(name)) return;
+
+            string ownerId = parts.Length > 5 ? parts[5] : "";
+            bool isPet = !string.IsNullOrEmpty(ownerId) && ownerId != "0000";
+
+            lock (_lock)
+            {
+                if (_task == null || _layer == null) return;
+
+                // 特殊怪：只认怪物（宠物同名也要排除），只进 specials
+                bool knownSpecial = !isPet && SpecialMonsters.Contains(name);
+                bool wlSpecial = false;
+                if (!isPet && !knownSpecial && SpecialNameCheck != null && _zone != null)
+                {
+                    try { wlSpecial = SpecialNameCheck(_zone.MapId, name); }
+                    catch { wlSpecial = false; }
+                }
+                if (knownSpecial || wlSpecial)
+                {
+                    int c;
+                    _layer.Specials.TryGetValue(name, out c);
+                    _layer.Specials[name] = c + 1;
+                    _log?.Invoke("[采集] 第" + _currentLayer + "层特殊怪：" + name + "×" + (c + 1)
+                                 + (wlSpecial ? "（白名单）" : ""));
+                    return;
+                }
+
+                // 宠物/召唤兽：直接忽略，绝不能当成怪物
+                if (isPet) return;
+
+                // 钥匙到手后不再收集（本层怪物只统计「进层 → 拿钥匙」区间）
+                if (!_acceptMonsters) return;
+
+                // 普通怪：NPC（id 以 4 开头），本层出现过的都记（去重）
+                if (entityId.Length > 0 && entityId[0] == '4')
+                {
+                    if (!_layer.Monsters.Contains(name))
+                    {
+                        _layer.Monsters.Add(name);
+                        if (_layer.Monster == null)
+                        {
+                            _layer.Monster = name;      // 兼容旧字段
+                            _layer.MonsterId = entityId;
+                        }
+                        _log?.Invoke("[采集] 第" + _currentLayer + "层怪物：" + name);
+                    }
+                }
+            }
+        }
+
+        // ============================================================
+        // 261：门坐标
+        // ============================================================
+
+        private void Handle261(string payload)
+        {
+            var parts = payload.Split(':');
+            // 105:Add:实体ID:Key:Value:Key:Value...
+            if (parts.Length < 6) return;
+            if (!parts[1].Equals("Add", StringComparison.OrdinalIgnoreCase)) return;
+
+            string entityId = parts[2];
+            if (string.IsNullOrEmpty(entityId)) return;
+
+            double? posX = null;
+            for (int i = 3; i + 1 < parts.Length; i += 2)
+            {
+                if (parts[i].Equals("PosX", StringComparison.OrdinalIgnoreCase))
+                {
+                    double v;
+                    if (double.TryParse(parts[i + 1], NumberStyles.Float,
+                                        CultureInfo.InvariantCulture, out v))
+                        posX = v;
+                }
+            }
+            if (!posX.HasValue) return;
+
+            lock (_lock)
+            {
+                if (_task == null) return;
+                if (_coords.Count > 500) _coords.Clear();   // 防御性上限
+                _coords[entityId] = posX.Value;
+            }
+        }
+
+        // ============================================================
+        // 273：选门交互
+        // ============================================================
+
+        private void Handle273(string payload)
+        {
+            var parts = payload.Split(':');
+            if (parts.Length < 4) return;
+
+            string entityId = parts[1];
+            string category = parts[2];
+
+            // 盘子玩法走独立判定
+            if (_task != null && _task.Mode == "plate")
+            {
+                HandlePlateJudge(parts, category);
+                return;
+            }
+
+            if (!category.Equals("019D", StringComparison.OrdinalIgnoreCase)) return;
+
+            lock (_lock)
+            {
+                if (_task == null) return;
+                if (!_doorWaiting && !_doorPending) return;
+                if (_doorPending) return;   // 本次已记录
+
+                CancelTimersLocked();
+                _doorWaiting = false;
+
+                string dir = ResolveDirectionLocked(entityId);
+
+                // 参数 10:20 = 直接失败
+                bool failed = parts.Length >= 5 && parts[3] == "10" && parts[4] == "20";
+                if (failed)
+                {
+                    _log?.Invoke("[采集] 第" + _currentLayer + "层选门失败（10/20）");
+                    FinalizeLayerLocked(dir, "fail", false);
+                    return;
+                }
+
+                _doorPending = true;
+                _pendingDirection = dir;
+                _resultTimer = new Timer(OnResultTimeout, null, DoorResultTimeoutMs, Timeout.Infinite);
+
+                _log?.Invoke("[采集] 第" + _currentLayer + "层选门："
+                             + (dir == null ? "方向未知" : dir + "门")
+                             + "，等待开门结果（15 秒）");
+            }
+        }
+
+        // ============================================================
+        // 盘子玩法
+        // ============================================================
+
+        /// <summary>
+        /// 盘子判定：273 的交互类别与码表由注册表内置规则提供。
+        ///   parts[0]=111, parts[1]=entityId, parts[2]=category, parts[3]=code
+        /// </summary>
+        private void HandlePlateJudge(string[] parts, string category)
+        {
+            var zone = _zone;
+            if (zone == null) return;
+            if (!category.Equals(zone.JudgeType, StringComparison.OrdinalIgnoreCase)) return;
+
+            string code = parts.Length > 3 ? parts[3] : "";
+
+            lock (_lock)
+            {
+                if (_task == null || _layer == null) return;
+                if (!_layer.PlateOpened) return;        // 没开过盘子，忽略其它交互
+
+                if (zone.IsFailCode(code))
+                {
+                    _log?.Invoke("[采集] 第" + _currentLayer + "层盘子失败（" + code + "）");
+                    FinalizePlateLocked(false);
+                    return;
+                }
+
+                if (zone.IsSuccessCode(code))
+                {
+                    _log?.Invoke("[采集] 第" + _currentLayer + "层盘子成功，下去了（" + code + "）");
+                    FinalizePlateLocked(true);
+                    return;
+                }
+
+                _log?.Invoke("[采集] 第" + _currentLayer + "层盘子判定码未知：" + code + "（规则 " + zone.RuleId + "）");
+            }
+        }
+
+        /// <summary>
+        /// 盘子收尾：成功 → 层号 +1；失败 → 层号不变（同层再次开盘子算新的一次尝试）
+        /// </summary>
+        private void FinalizePlateLocked(bool success)
+        {
+            if (_task == null || _layer == null) return;
+
+            _layer.PlateResult = success ? "success" : "fail";
+            _layer.PlateRuleId = _zone != null ? _zone.RuleId : "";
+
+            var finished = _layer;
+            _task.Layers.Add(finished);
+            _layer = null;
+
+            _log?.Invoke("[采集] 第" + _currentLayer + "层记录完成：盘子"
+                         + (success ? "成功" : "失败"));
+
+            try
+            {
+                var h = OnPlateLayerReady;
+                if (h != null) h(finished, _task.MapId, _zone != null ? _zone.Label : _task.MapId);
+            }
+            catch { }
+
+            if (success) _currentLayer++;
+
+            _layer = new VaultLayer { LayerNum = _currentLayer };
+            _acceptMonsters = true;
+            CancelTimersLocked();
+            ResetDoorFieldsLocked();
+        }
+        /// <summary>方向判定：保送 &gt; 261 坐标</summary>
+        private string ResolveDirectionLocked(string entityId)
+        {
+            if (_glowDirection != null) return _glowDirection;
+
+            double posX;
+            if (!string.IsNullOrEmpty(entityId) && _coords.TryGetValue(entityId, out posX))
+            {
+                if (posX > 15) return "右";
+                if (posX < -15) return "左";
+                if (posX >= -2 && posX <= 2) return "中";
+                _log?.Invoke("[采集] PosX=" + posX.ToString("0.##", CultureInfo.InvariantCulture)
+                             + " 超出预期范围，方向记为未知");
+            }
+            else
+            {
+                _log?.Invoke("[采集] 未找到门坐标，方向记为未知（可能需补充 34 门实体规则）");
+            }
+
+            return null;
+        }
+
+        // ============================================================
+        // 层推进
+        // ============================================================
+
+        private void OnKeyObtainedLocked()
+        {
+            if (_task == null || _layer == null) return;
+            if (_doorWaiting || _doorPending) return;
+
+            CancelTimersLocked();
+
+            _lastKeyTime = NowIso();
+            _acceptMonsters = false;   // 钥匙到手，本层怪物收集结束
+            _doorWaiting = true;
+
+            // 本层信息齐全 → 通知推荐模块
+            try
+            {
+                var h = OnLayerReady;
+                if (h != null && _layer != null)
+                {
+                    h(_layer, _task.MapId, _zone != null ? _zone.Label : _task.MapId);
+                }
+            }
+            catch { }
+            _doorPending = false;
+            _pendingDirection = null;
+            _glowDirection = null;
+
+            _doorTimer = new Timer(OnDoorWaitTimeout, null, DoorWaitTimeoutMs, Timeout.Infinite);
+
+            _log?.Invoke("[采集] 第" + _currentLayer + "层拿到钥匙，等待选门（60 秒）");
+        }
+
+        private void OnDoorWaitTimeout(object state)
+        {
+            lock (_lock)
+            {
+                if (!_doorWaiting || _task == null) return;
+
+                if (_glowDirection != null)
+                {
+                    FinalizeLayerLocked(_glowDirection, "success", true);
+                    return;
+                }
+
+                _log?.Invoke("[采集] 第" + _currentLayer + "层等待选门超时");
+                FinalizeLayerLocked(null, null, false);
+            }
+        }
+
+        private void OnResultTimeout(object state)
+        {
+            lock (_lock)
+            {
+                if (!_doorPending || _task == null) return;
+                _log?.Invoke("[采集] 第" + _currentLayer + "层开门结果超时，记为未知");
+                FinalizeLayerLocked(_pendingDirection, "unknown", false);
+            }
+        }
+
+        private void FinalizeLayerLocked(string direction, string result, bool guaranteed)
+        {
+            if (_task == null || _layer == null)
+            {
+                CancelTimersLocked();
+                ResetDoorFieldsLocked();
+                return;
+            }
+
+            _layer.DoorChosen = direction;
+            _layer.DoorResult = guaranteed ? "success" : result;
+            _layer.DoorGuaranteed = guaranteed;
+            _layer.DoorTime = _lastKeyTime;
+
+            var finishedLayer = _layer;
+            _task.Layers.Add(finishedLayer);
+            _layer = null;
+
+            _log?.Invoke("[采集] 第" + _currentLayer + "层完成："
+                         + (direction == null ? "未选门" : direction + "门")
+                         + " / " + ResultText(finishedLayer));
+
+            _currentLayer++;
+            _layer = new VaultLayer { LayerNum = _currentLayer };
+            _acceptMonsters = true;   // 新的一层重新开始收怪物
+
+            CancelTimersLocked();
+            ResetDoorFieldsLocked();
+        }
+
+        private static string ResultText(VaultLayer l)
+        {
+            if (l == null) return "-";
+            if (l.DoorGuaranteed) return "保送";
+            if (l.DoorResult == "success") return "成功";
+            if (l.DoorResult == "fail") return "失败";
+            return "未知";
+        }
+
+        private void CancelTimersLocked()
+        {
+            if (_doorTimer != null) { try { _doorTimer.Dispose(); } catch { } _doorTimer = null; }
+            if (_resultTimer != null) { try { _resultTimer.Dispose(); } catch { } _resultTimer = null; }
+            if (_platePreTimer != null) { try { _platePreTimer.Dispose(); } catch { } _platePreTimer = null; }
+            _platePreTarget = null;
+        }
+
+        // ============================================================
+        // 盘子提前判断
+        // ============================================================
+
+        /// <summary>
+        /// 调度一次「开宝箱后的提前判断」：每次尝试只会推一条。
+        /// 必须在 _lock 内调用。重复事件（多个金币 / 多件物品）只会把定时器顺延。
+        /// </summary>
+        private void SchedulePlatePreCheckLocked()
+        {
+            SchedulePlatePreCheckLocked(PlatePreCheckDelayMs);
+        }
+
+        /// <summary>
+        /// 调度一次「开宝箱后的提前判断」：每次尝试只会推一条。
+        /// delayMs 用不同值区分：拿到金币/物品后合并等 0.8s；已开阵但还没判定时尽快（几十毫秒）推。
+        /// </summary>
+        private void SchedulePlatePreCheckLocked(int delayMs)
+        {
+            if (_task == null || _task.Mode != "plate") return;
+            if (_layer == null) return;
+            if (_layer.PlatePreCheckFired) return;
+            if (_layer.PlateResult != null) return;   // 已经出结果 → 提前判断没意义
+
+            _platePreTarget = _layer;
+            if (_platePreTimer == null)
+                _platePreTimer = new Timer(OnPlatePreCheckTimer, null, delayMs, Timeout.Infinite);
+            else
+                _platePreTimer.Change(delayMs, Timeout.Infinite);
+        }
+
+        private void OnPlatePreCheckTimer(object state)
+        {
+            try
+            {
+                VaultLayer layer = null;
+                string mapId = null;
+                string label = null;
+
+                lock (_lock)
+                {
+                    var target = _platePreTarget;
+                    if (target == null || !ReferenceEquals(target, _layer)) return;
+                    if (_task == null || _task.Mode != "plate") return;
+                    if (target.PlateResult != null) return;
+                    if (target.PlatePreCheckFired) return;
+
+                    target.PlatePreCheckFired = true;
+                    layer = target;
+                    mapId = _task.MapId;
+                    label = _zone != null ? _zone.Label : _task.MapId;
+                }
+
+                var h = OnPlatePreCheck;
+                if (h != null) h(layer, mapId, label);
+            }
+            catch { }   // 定时器线程上的任何异常都不能把插件带走
+        }
+
+        private void CancelResultTimerLocked()
+        {
+            if (_resultTimer != null) { try { _resultTimer.Dispose(); } catch { } _resultTimer = null; }
+        }
+
+        private void ResetDoorFieldsLocked()
+        {
+            _lastKeyTime = null;
+            _doorWaiting = false;
+            _doorPending = false;
+            _pendingDirection = null;
+            _glowDirection = null;
+        }
+
+        /// <summary>插件卸载时调用</summary>
+        public void Shutdown()
+        {
+            lock (_lock)
+            {
+                if (_task != null) EndTaskLocked("plugin_unload");
+                CancelTimersLocked();
+            }
+        }
+
+        // ============================================================
+        // 构建上传 JSON（schema 2）
+        // ============================================================
+
+        private string BuildJson(VaultTask t)
+        {
+            var layers = new JArray();
+            foreach (var l in t.Layers)
+            {
+                var specials = new JArray();
+                foreach (var kv in l.Specials)
+                    specials.Add(new JObject { ["name"] = kv.Key, ["count"] = kv.Value });
+
+                var items = new JArray();
+                foreach (var it in l.Items) items.Add(it);
+
+                var door = new JObject
+                {
+                    ["chosen"] = l.DoorChosen == null ? JValue.CreateNull() : new JValue(l.DoorChosen),
+                    ["result"] = l.DoorResult == null ? JValue.CreateNull() : new JValue(l.DoorResult),
+                    ["guaranteed"] = l.DoorGuaranteed,
+                    ["time"] = l.DoorTime == null ? JValue.CreateNull() : new JValue(l.DoorTime)
+                };
+
+                JObject plate = null;
+                if (l.PlateOpened)
+                {
+                    plate = new JObject
+                    {
+                        ["opened"] = true,
+                        ["result"] = l.PlateResult == null ? JValue.CreateNull() : new JValue(l.PlateResult),
+                        ["rule_id"] = l.PlateRuleId == null ? JValue.CreateNull() : new JValue(l.PlateRuleId)
+                    };
+                }
+
+                var monsterArr = new JArray();
+                foreach (var mn in l.Monsters) monsterArr.Add(mn);
+
+                layers.Add(new JObject
+                {
+                    ["layer_num"] = l.LayerNum,
+                    ["monster"] = l.Monster == null ? JValue.CreateNull() : new JValue(l.Monster),
+                    ["monsters"] = monsterArr,
+                    ["monster_id"] = l.MonsterId == null ? JValue.CreateNull() : new JValue(l.MonsterId),
+                    ["special_monsters"] = specials,
+                    ["items"] = items,
+                    ["door"] = door,
+                    ["plate"] = plate == null ? JValue.CreateNull() : (JToken)plate
+                });
+            }
+
+            string nickname = ConfigManager.GetString("vault.nickname", "");
+            if (string.IsNullOrWhiteSpace(nickname)) nickname = "匿名";
+
+            var obj = new JObject
+            {
+                ["schema"] = 2,
+                ["contributor"] = nickname,
+                ["map_id"] = t.MapId,
+                ["zone_name"] = t.ZoneName,
+                ["mode"] = t.Mode,
+                ["door_count"] = t.DoorCount,
+                ["start_time"] = t.StartTime,
+                ["end_time"] = t.EndTime,
+                ["end_reason"] = t.EndReason,
+                ["client"] = PluginInfo.UserAgent,
+                ["party_ids"] = new JArray(),
+                ["layers"] = layers
+            };
+
+            return obj.ToString(Newtonsoft.Json.Formatting.None);
+        }
+
+        private static string NowIso()
+        {
+            return DateTime.Now.ToString("yyyy-MM-ddTHH:mm:sszzz", CultureInfo.InvariantCulture);
+        }
+
+        private static string Shorten(string s, int max)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Length <= max ? s : s.Substring(0, max) + "…";
+        }
+    }
+}

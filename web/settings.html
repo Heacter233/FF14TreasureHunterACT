@@ -728,6 +728,62 @@
   .pub-status.ok  { color: #90d090; }
   .pub-status.err { color: #e08080; }
   .pub-status.info { color: #f0d080; }
+
+  /* ---- 数据网站入口（复用站点 brand 锁标：菱形 + 宝库观测站） ---- */
+  .site-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    padding: 9px 16px 9px 14px;
+    border: 1px solid #4a4335;
+    border-radius: 6px;
+    text-decoration: none;
+    background: linear-gradient(135deg, rgba(200, 168, 88, 0.10), rgba(88, 224, 212, 0.05));
+    transition: border-color .15s, box-shadow .15s, background .15s;
+  }
+  .site-link:hover,
+  .site-link:focus {
+    border-color: #c8a858;
+    box-shadow: 0 0 0 1px rgba(200, 168, 88, 0.28) inset, 0 0 14px rgba(88, 224, 212, 0.10);
+    background: linear-gradient(135deg, rgba(200, 168, 88, 0.18), rgba(88, 224, 212, 0.08));
+    outline: none;
+  }
+  .site-link .mark {
+    width: 20px; height: 20px;
+    position: relative;
+    flex: 0 0 auto;
+    border: 1px solid #c8a858;
+    transform: rotate(45deg);
+    background: linear-gradient(135deg, rgba(200, 168, 88, 0.18), rgba(88, 224, 212, 0.06));
+  }
+  .site-link .mark::before {
+    content: "";
+    position: absolute;
+    inset: 4px;
+    border: 1px solid rgba(88, 224, 212, 0.75);
+  }
+  .site-link .mark::after {
+    content: "";
+    position: absolute;
+    inset: 7px;
+    background: #58e0d4;
+    opacity: 0.85;
+  }
+  .site-link .cn {
+    display: block;
+    color: #f0d080;
+    font-size: 13px;
+    letter-spacing: 0.22em;
+  }
+  .site-link .en {
+    display: block;
+    color: #808080;
+    font-size: 11px;
+    letter-spacing: 0.26em;
+    text-transform: uppercase;
+    margin-top: 3px;
+  }
+  .site-link .go { color: #c8a858; font-size: 14px; margin-left: 2px; }
 </style>
 </head>
 <body>
@@ -739,6 +795,7 @@
     <nav id="nav">
       <a data-tab="general" class="active">通用</a>
       <a data-tab="detection">识别规则</a>
+      <a data-tab="vault">宝物库采集</a>
       <a data-tab="postnamazu">鲶鱼精</a>
       <a data-tab="notification">通知</a>
       <a data-tab="segment">分段与自动发送</a>
@@ -813,6 +870,7 @@
   const TABS = {
     general:      { title: '通用设置',         subtitle: '界面、单位、悬浮窗' },
     detection:    { title: '识别规则',         subtitle: '决定能否统计到地图完成与魔纹' },
+    vault:         { title: '宝物库采集',     subtitle: '采集并上传选门数据（匿名）' },
     postnamazu:   { title: '鲶鱼精邮差',       subtitle: '消息发送通道' },
     notification: { title: 'Windows 通知',     subtitle: '系统通知开关' },
     segment:      { title: '分段与自动发送',   subtitle: '自动分段触发条件 + 自动发送' },
@@ -892,6 +950,7 @@
     switch (state.currentTab) {
       case 'general':      content.innerHTML = renderGeneral(); break;
       case 'detection':    content.innerHTML = renderDetection(); bindDetectionEvents(); break;
+      case 'vault':         content.innerHTML = renderVault(); bindVaultEvents(); break;
       case 'postnamazu':   content.innerHTML = renderPostnamazu(); break;
       case 'notification': content.innerHTML = renderNotification(); break;
       case 'segment':      content.innerHTML = renderSegment(); break;
@@ -2425,6 +2484,181 @@
           .catch(() => showStatus('读取默认值失败（插件可能未启动）', 'error'));
       });
     });
+  }
+  // ============ 宝物库采集 ============
+  function renderVault() {
+    return `
+      <div class="group">
+        <h2>采集与上传</h2>
+        <div style="color:#c8a24a;font-size:13px;line-height:1.8;margin-bottom:14px">
+          本功能会记录宝物库每层的<strong>怪物、特殊怪、战利品、选门方向与结果</strong>，
+          并在任务结束时<strong>匿名上传</strong>到统计服务器，仅用于统计选门规律。
+          不含角色名、聊天内容等个人信息。
+        </div>
+        ${fieldCheckboxWithDefault('vault.collect_enabled', '启用宝物库采集',
+            true, '关闭后不再记录，也不会上传')}
+        ${fieldCheckboxWithDefault('vault.upload_enabled', '允许上传采集数据',
+            true, '关闭后只在本地采集，不发往服务器')}
+        ${fieldText('vault.nickname', '贡献者昵称', '留空则显示为「匿名」', 32)}
+        <div style="color:#808080;font-size:13px;line-height:1.8">
+          · 昵称会出现在统计页的贡献者列表，留空即匿名<br>
+          · 采集/上传开关改了立即生效；昵称改完回插件主界面点「重载配置」生效
+        </div>
+
+        <div style="border-top:1px solid #333;margin:18px 0 14px"></div>
+        <h2 style="font-size:15px">大数据建议</h2>
+        <div style="color:#c8a24a;font-size:13px;line-height:1.8;margin-bottom:14px">
+          开启后，插件会按服务器汇总的样本，在你<strong>选门</strong>或<strong>开盘子</strong>之前推一条参考建议。
+          样本不足时会明确写「数据不足」，不会瞎猜；结果同时出现在运行日志、悬浮窗和聊天窗口（/e）。
+        </div>
+        ${fieldCheckboxWithDefault('vault.suggest_enabled', '使用大数据提供建议',
+            false, '主开关：关闭后不推送任何建议（推荐数据仍会后台更新，用于特殊怪白名单识别）')}
+        ${fieldCheckboxWithDefault('vault.suggest_door_enabled', '选门建议',
+            true, '拿到本层钥匙、还没选门时推送')}
+        ${fieldCheckboxWithDefault('vault.suggest_plate_enabled', '盘子建议',
+            false, '开宝箱（系统金币）后、启动魔法阵之前推送；目前盘子样本普遍不足，多数只会提示「数据不足」')}
+        <div id="recoStatus" style="margin-top:6px;font-size:12px;color:#808080">推荐数据：读取中…</div>
+      </div>
+
+      <div class="group">
+        <h2>当前状态</h2>
+        <div id="vaultStatus" style="font-size:13px;line-height:2;color:#ccc">读取中…</div>
+        <button class="btn" id="vaultRetryBtn" style="margin-top:10px">重试待上传</button>
+        <div id="vaultMsg" style="font-size:12px;margin-top:8px;color:#808080"></div>
+      </div>
+
+      <div class="group">
+        <h2>采集的数据（逐项说明）</h2>
+        <table style="width:100%;font-size:13px;line-height:1.9;color:#c8c8c8">
+          <tr>
+            <td style="width:110px;color:#6c6;vertical-align:top;padding:4px 10px 4px 0">会采集</td>
+            <td style="padding:4px 0">
+              · 每层的<b>怪物名</b>、<b>特殊怪名</b><br>
+              · 该层获得的<b>战利品物品名</b>（队伍模式只报队伍 R 点贵重品）<br>
+              · 选择的门（左/中/右）、<b>是否成功</b>、是否发光保送<br>
+              · 进入的<b>区域名</b>与时间<br>
+              · 你填写的<b>贡献者昵称</b>（默认匿名）
+            </td>
+          </tr>
+          <tr>
+            <td style="color:#c66;vertical-align:top;padding:10px 10px 4px 0">不会采集</td>
+            <td style="padding:10px 0 4px 0">
+              · 角色名、服务器、账号信息<br>
+              · 聊天内容、队伍成员、好友关系<br>
+              · 金币、位置坐标、背包、仓库<br>
+              · 任何可用于识别你本人的信息
+            </td>
+          </tr>
+          <tr>
+            <td style="color:#c8a24a;vertical-align:top;padding:10px 10px 4px 0">用途</td>
+            <td style="padding:10px 0 4px 0">
+              仅用于统计「哪一层选哪个门更容易成功」，结果公开在数据网站。<br>
+              <b>采集的数据不做任何商业用途</b>，不出售、不提供给第三方。
+            </td>
+          </tr>
+        </table>
+
+        <div style="margin-top:16px;display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+          <a class="site-link" href="https://heikadi.top/FF14ds/WBKJ/deep/" target="_blank" rel="noopener noreferrer"
+             title="打开数据网站 · 宝库观测站（新窗口）">
+            <span class="mark" aria-hidden="true"></span>
+            <span>
+              <span class="cn">宝库观测站</span>
+              <span class="en">Allagan Vault Observatory</span>
+            </span>
+            <span class="go" aria-hidden="true">↗</span>
+          </a>
+          <span style="color:#808080;font-size:12px">可以看到所有人的汇总统计</span>
+        </div>
+      </div>
+
+      <div class="group">
+        <h2>支持范围</h2>
+        <div style="color:#808080;font-size:13px;line-height:1.9">
+          <strong>选门玩法</strong>：水城宝物库、运河宝物库、运河宝物库深层、
+          梦羽宝境、惊奇百宝城、加加财富天坑。<br>
+          <strong>盘子玩法</strong>：厄尔庇斯育体宝殿、巡梦金库、运河宝物库神殿、梦羽宝殿
+          （采集本层怪物、战利品与「是否下去」，并给出成功率参考）。<br><br>
+          方向判定依赖门坐标；取不到坐标时该层记为「未选门」，不影响其它字段。
+        </div>
+      </div>
+    `;
+  }
+
+  function bindVaultEvents() {
+    const statusEl = document.getElementById('vaultStatus');
+    const msgEl = document.getElementById('vaultMsg');
+    const btn = document.getElementById('vaultRetryBtn');
+
+    function refresh() {
+      fetch(API + '/api/vault/status')
+        .then(r => r.json())
+        .then(s => {
+          const rows = [];
+          // 老版本插件不会返回 consent_given / collector_enabled：退回到旧口径，别显示成「未同意」
+          const newApi = (typeof s.consent_given !== 'undefined');
+          if (newApi) {
+            rows.push('同意贡献：' + (s.consent_given ? '<b style="color:#6c6">已同意</b>' : '<b style="color:#c66">未同意</b>'));
+            rows.push('采集（实际）：' + (s.collector_enabled ? '<b style="color:#6c6">运行中</b>' : '<b style="color:#c66">未运行</b>')
+              + (s.consent_given && s.collect_enabled && !s.collector_enabled
+                  ? ' <span style="color:#c8a24a">· 开关已开但采集器没跑，请检查是否刚重启/主界面开关是否勾选</span>' : ''));
+          } else {
+            rows.push('采集：' + (s.collect_enabled ? '<b style="color:#6c6">已启用</b>' : '<b style="color:#c66">已关闭</b>')
+              + ' <span style="color:#777">· 旧版插件，重启/更新后可见更详细状态</span>');
+          }
+          rows.push('上传：' + (s.upload_enabled ? '<b style="color:#6c6">已启用</b>' : '<b style="color:#c66">已关闭</b>'));
+          if (typeof s.suggest_enabled !== 'undefined') {
+            const subs = [];
+            if (s.suggest_door_enabled) subs.push('选门');
+            if (s.suggest_plate_enabled) subs.push('盘子');
+            rows.push('建议：' + (s.suggest_enabled
+              ? '<b style="color:#6c6">已开启</b>' + (subs.length ? '（' + subs.join(' + ') + '）' : '（未选任何子项，不会推送）')
+              : '<b style="color:#c66">已关闭</b>'));
+          }
+          rows.push('地图表：' + escapeHtml(s.registry_source || '-'));
+          rows.push('待上传：' + (s.pending || 0) + ' 条');
+          if (s.collecting) {
+            rows.push('正在记录：<b style="color:#c8a24a">' + escapeHtml(s.map_id || '-') + '</b> 第 ' + (s.layer || 0) + ' 层');
+          } else {
+            rows.push('正在记录：<span style="color:#777">未在宝物库</span>');
+          }
+          if (statusEl) statusEl.innerHTML = rows.join('<br>');
+
+          const recoEl = document.getElementById('recoStatus');
+          if (recoEl) {
+            const r = s.reco;
+            if (!r) {
+              recoEl.innerHTML = '推荐数据：<span style="color:#777">旧版插件不返回该信息，更新插件后可见</span>';
+            } else if (!r.has_data) {
+              recoEl.innerHTML = '推荐数据：<span style="color:#e08080">' +
+                (r.last_error ? '未就绪（' + escapeHtml(r.last_error) + '）' : '尚未拉取') + '</span>';
+            } else {
+              recoEl.innerHTML = '推荐数据：版本 ' + escapeHtml(r.version || '?') +
+                (r.age_minutes >= 0 ? ' · ' + r.age_minutes + ' 分钟前拉取' : '') +
+                (r.last_error ? '<span style="color:#e08080"> · 上次刷新失败：' + escapeHtml(r.last_error) + '</span>' : '');
+            }
+          }
+        })
+        .catch(() => { if (statusEl) statusEl.textContent = '读取失败（插件可能未启动）'; });
+    }
+
+    refresh();
+    if (window.__vaultTimer) clearInterval(window.__vaultTimer);
+    window.__vaultTimer = setInterval(refresh, 3000);
+
+    if (btn) {
+      btn.addEventListener('click', () => {
+        btn.disabled = true;
+        if (msgEl) msgEl.textContent = '正在重试…';
+        fetch(API + '/api/vault/retry')
+          .then(r => r.json())
+          .then(j => {
+            if (msgEl) msgEl.textContent = j.message || (j.ok ? '已开始重试' : '重试失败');
+            setTimeout(() => { refresh(); btn.disabled = false; }, 1500);
+          })
+          .catch(() => { if (msgEl) msgEl.textContent = '请求失败'; btn.disabled = false; });
+      });
+    }
   }
 
   // ---------- 鲶鱼精 ----------

@@ -113,6 +113,27 @@ namespace FF14TreasureHunterACT
                     ["segment_only"] = false
                 },
 
+                // ===== 宝物库数据采集与上传 =====
+                ["vault"] = new JObject
+                {
+                    ["collect_enabled"] = true,
+                    ["upload_enabled"] = true,
+                    ["nickname"] = "",
+                    ["notify_start_end"] = false,
+                    ["debug_log"] = false,
+                    // 用户是否已明确同意贡献数据（首次启动默认 false，必须手动同意）
+                    ["consent_given"] = false,
+                    // 是否已经弹过授权窗口（决定复选框要不要闪烁提示）
+                    ["consent_prompted"] = false,
+                    // 使用大数据提供建议（主开关；关闭时不推送任何建议）
+                    ["suggest_enabled"] = false,
+                    // 子开关：选门建议（拿到钥匙时推送）/ 盘子建议（开宝箱时提前推送）
+                    ["suggest_door_enabled"] = true,
+                    ["suggest_plate_enabled"] = false,
+                    // 单人模式下的物品黑名单：这类物品人人大量获得，记录无意义且增加传输量
+                    ["loot_blacklist"] = new JArray { "魔晶石", "之晶簇", "之水晶", "之碎晶" }
+                },
+
                 ["money_unit_wan"] = true
             };
         }
