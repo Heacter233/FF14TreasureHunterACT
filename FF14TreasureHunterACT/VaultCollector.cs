@@ -251,13 +251,17 @@ namespace FF14TreasureHunterACT
                 DoorCount = def.DoorCount,
                 StartTime = NowIso()
             };
-            _currentLayer = 1;
-            _layer = new VaultLayer { LayerNum = 1 };
+            _currentLayer = def.Mode == "plate" ? 0 : 1;
+            _layer = new VaultLayer { LayerNum = _currentLayer };
             _acceptMonsters = true;
             _coords.Clear();
 
-            _log?.Invoke("[采集] 开始记录 " + def.Label + "（" + def.MapId + "，"
-                         + def.DoorCount + " 门）第 1 层");
+            // 盘子玩法：刚进图没有怪、第一次启动魔法阵/潜网巡梦是必成功的「入口层（第0层）」，
+            // 这一层不计入统计、不上传、不推建议；真正第 1 层从入口过渡之后开始。
+            _log?.Invoke(def.Mode == "plate"
+                ? "[采集] 开始记录 " + def.Label + "（" + def.MapId + "，盘子）入口层（第0层，必成功、不计入统计）"
+                : "[采集] 开始记录 " + def.Label + "（" + def.MapId + "，"
+                  + def.DoorCount + " 门）第 1 层");
 
             // 通知外部「新一趟开始」：回调必须极轻（只做判断 + 丢线程池）
             var started = OnTaskStarted;
@@ -280,11 +284,12 @@ namespace FF14TreasureHunterACT
         {
             if (_task == null) return;
 
-            if (_layer != null)
+            // 入口层（盘子第0层）不入库：没有怪、必成功，统计上没有意义
+            if (_layer != null && _layer.LayerNum >= 1)
             {
                 _task.Layers.Add(_layer);
-                _layer = null;
             }
+            _layer = null;
 
             _task.EndTime = NowIso();
             _task.EndReason = reason;
@@ -786,6 +791,21 @@ namespace FF14TreasureHunterACT
             _layer.PlateResult = success ? "success" : "fail";
             _layer.PlateRuleId = _zone != null ? _zone.RuleId : "";
 
+            // ---------- 入口层（第0层）：必成功，直接过渡到真正的第1层 ----------
+            // 不写库、不触发大盘子事件（也就是不推建议）、不参与上传。
+            if (_currentLayer < 1)
+            {
+                _log?.Invoke("[采集] 入口层（第0层）"
+                             + (success ? "必成功" : "结果非成功，仍按入口处理")
+                             + " → 进入真正的第 1 层（本层不计入统计）");
+                _currentLayer = 1;
+                _layer = new VaultLayer { LayerNum = _currentLayer };
+                _acceptMonsters = true;
+                CancelTimersLocked();
+                ResetDoorFieldsLocked();
+                return;
+            }
+
             var finished = _layer;
             _task.Layers.Add(finished);
             _layer = null;
@@ -958,6 +978,7 @@ namespace FF14TreasureHunterACT
         {
             if (_task == null || _task.Mode != "plate") return;
             if (_layer == null) return;
+            if (_layer.LayerNum < 1) return;         // 入口层（第0层）不推建议
             if (_layer.PlatePreCheckFired) return;
             if (_layer.PlateResult != null) return;   // 已经出结果 → 提前判断没意义
 

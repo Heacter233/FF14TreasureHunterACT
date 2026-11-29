@@ -78,3 +78,11 @@ _deploy/
 
 # 私有密钥与构建产物
 private/
+
+# ============ 服务端 / 本地运维产物（不随插件仓库发布）============
+# 服务器 PHP 源码（含后台逻辑与站点路径）、备份、抓图、对照素材
+_server_deploy/
+_server_backup/
+_shots/
+assets/
+/update_cache.php
