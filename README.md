@@ -400,115 +400,184 @@ FF14TreasureHunterACT/
 ---
 ## 配套数据服务器（自建）
 
-插件把「贡献数据」上传到自建站点，站点聚合后生成汇总数据，再供插件拉建议、供网页展示。链路如下：
+本节只讲**协议与数据契约**：上传的数据长什么样、服务端要返回什么、建议怎么算。
+按这份说明实现，就能和插件正常通信，**插件运行逻辑不需要改**（只需要把地址常量改成你的站点，见「关于自动更新」一节）。
+
+> 服务器端 PHP 源码不公开：后台、聚合与缓存实现都在里面，公开等于把站点结构摊开。
+> 但只要下面的字段与规则对得上，你写自己的实现完全兼容。
+
+### 1. 总体链路
 
 ```
-客户端插件 ──POST upload.php──▶ SQLite(g10.sqlite) ──update_cache.php──▶ data/summary.json · overview.json
-     ▲                                                                              │
-     └──GET recommend.php?map=G18&version=…◀──────────── summary.json ◀────────────┘
-网页 index / map / layer / items / plate.php ──读 summary · overview──▶ 展示
+插件 ──POST /upload.php（JSON + X-Auth-Key）──▶ 你的入库（SQLite / MySQL 都行）
+                                                    │
+                                          聚合脚本（每 5–15 分钟）
+                                                    ▼
+                                            summary.json（建议缓存）
+插件 ──GET /recommend.php?...（X-Auth-Key + X-Client-Key）──▶ 读 summary.json 返回
+网页 ──读 summary.json / overview.json──▶ 展示（可选，只做插件接入可以不做网页）
 ```
 
-> **白名单机制**：只有 `monster_data.json` / `item_whitelist.json` 里登记过的怪物与物品才会进统计和展示，误采集的数据不会污染页面。
+### 2. 接口一：上传 `POST /upload.php`
 
-### 环境要求
+**请求头**
 
-- Windows + IIS（Apache / nginx 同样可以），启用 PHP
-- **PHP 5.6+**（在 5.6.8 与 7.x 上验证过），需要 `pdo_sqlite`、`json`、`mbstring`
-- 不需要 MySQL：数据都在 `data/g10.sqlite`
-
-### 目录结构
-
-```
-站点根目录/
-├─ index.php  map.php  layer.php  items.php  plate.php     前端页面
-├─ upload.php          上传接口（校验 X-Auth-Key → 写库）
-├─ recommend.php       建议接口（X-Auth-Key + X-Client-Key → 读缓存）
-├─ update_cache.php    聚合：DB → data/summary.json、data/overview.json
-├─ lib.php             公共函数（白名单、层级推断、图标、格式化）
-├─ admin.php           后台（白名单 / 图标 / 盘子层级 / 缓存重建）
-├─ decor.php  share.php  data_live.php  data_freshness.php
-├─ css/  js/  images/{monsters,layers,items}/
-└─ data/
-   ├─ g10.sqlite                  采样库（tasks / layers 等表，由 upload.php 自动建表）
-   ├─ maps_v2.json                地图注册表（map_id、模式、门数、特殊怪）
-   ├─ monster_data.json           怪物白名单 + 图标关联
-   ├─ item_whitelist.json         物品白名单
-   ├─ plate_tiers.json            盘子层级配置（层级名 / 终层 / 特殊层 / 怪物绑定）
-   ├─ summary.json  overview.json 聚合缓存（update_cache.php 生成）
-   └─ client_key.php  admin_secret.php   客户端密钥 / 后台口令哈希（部署时生成，勿入库）
-```
-
-### 部署步骤
-
-1. **装环境**：IIS + PHP（`php.ini` 打开 `pdo_sqlite`），站点指向站点根目录。
-2. **传文件**：PHP + 前端 + `data/` 下的 JSON 配置；`g10.sqlite` 可以不给，首次上传会自动建表。
-3. **生成客户端密钥**：`php set_client_key.php` → 写入 `data/client_key.php`；把同一串密钥放进插件仓库的 `private/client_key.txt` 再编译（构建时注入 `SecretConfig.ClientKey`，**仓库本身不含密钥**）。
-4. **设置后台口令**：`php set_admin_password.php`（写入 `data/admin_secret.php`）。
-5. **初始化 / 迁移**：按需执行 `php migrate_v2.php`、`migrate_v3.php`、`migrate_v4.php`、`migrate_plate_layers.php`。
-6. **生成缓存**：`php update_cache.php` → 产出 `summary.json` / `overview.json`。
-7. **定时重建缓存**：Windows 计划任务每 5–15 分钟执行
-   `C:\php\php.exe <站点根目录>\update_cache.php`（网页数据更新延迟就是这个周期）。
-8. **备份**：定期备份 `data/g10.sqlite` 和 `data/*.json`；覆盖前建议先存 `*.bak.yyyyMMdd_HHmmss`。
-
-### 接口约定（客户端 ↔ 服务器）
-
-**上传** `POST /upload.php`
-
-| 项 | 说明 |
+| 头 | 说明 |
 |---|---|
-| 请求头 `X-Auth-Key` | HMAC 签名（时间戳参与，约 20 秒内有效，防重放） |
-| 请求体 | JSON：`{schema, map_id, zone_name, mode, door_count, map_type, party_ids[], start_time, end_time, end_reason, contributor, layers[]}` |
-| `layers[]` | 每层：`layer_num`、`monster`、`monsters[]`、`special_monsters{}`、`items[]`、`plate{}`（盘子结果） |
+| `X-Auth-Key` | 签名串。算法见本仓库 `FF14TreasureHunterACT/VaultAuth.cs` 的 `BuildKey()`：`HMAC-SHA256(内置 salt, UTC 时间 "yyyyMMddHHmmss")` 32 字节 + 6 字节设备指纹 + 14 字节时间戳，按固定逆交织表打乱后 Base64。**服务端照抄这个实现即可校验**（密钥与打乱表都在该源文件里，不是服务器秘密） |
+| `Content-Type` | `application/json; charset=utf-8` |
 
-**建议** `GET /recommend.php?map=G18&version=<已缓存版本>`
+校验建议：
+- 解出时间戳，只接受 **±20 秒**内的请求；
+- 同一签名只允许用一次（把签名哈希存 20 秒，重复即拒），防重放；
+- 设备指纹仅记录，不参与判定。
 
-| 项 | 说明 |
-|---|---|
-| 请求头 | `X-Auth-Key`（同上）+ `X-Client-Key`（编译期注入的客户端密钥） |
-| 返回 | `{schema, data_version, maps:{ "<map>": { layers: { "1": { overall, combos } } } }}`；`version` 与最新一致时返回 `{unchanged:true}` |
+**请求体（`schema: 2`）**
 
-**自更新** `version.json`（放在分发目录，例如 `/ACThtml/`）
-
-```json
+```jsonc
 {
-  "html_version": "20261129",
-  "data_version": "20261013",
-  "plugin_version": "1.2.2.1",
-  "plugin_url": "https://<你的站点>/ACThtml/FF14TreasureHunterACT.dll",
-  "files": ["overlay.html", "history.html", "settings.html", "mobile.html"]
+  "schema": 2,
+  "contributor": "昵称或 匿名",
+  "map_id": "G18",                 // 地图 ID，见 maps_v2.json
+  "zone_name": "巡梦金库",          // 游戏内区域名
+  "mode": "plate",                  // door=选门图 / plate=盘子图
+  "door_count": 0,                  // 选门图的门数；盘子图为 0
+  "start_time": "2026-11-29T21:03:11+08:00",
+  "end_time":   "2026-11-29T21:41:02+08:00",
+  "end_reason": "任务结束，共 5 层",
+  "client": "FF14TreasureHunterACT/1.2.2.1",
+  "party_ids": [],                  // 目前恒为空数组
+  "layers": [
+    {
+      "layer_num": 1,
+      "monster": "金库执宝精",        // 代表怪（可能为 null）
+      "monsters": ["金库执宝精", "金库飞天猫"],  // 本层出现过的普通怪（去重）
+      "monster_id": null,
+      "special_monsters": [ { "name": "黄金猫", "count": 1 } ],
+      "items": ["暮光宝石"],          // 本层出货（白名单外的会由服务端过滤）
+      "door":  { "chosen": "左", "result": "success", "guaranteed": false, "time": "21:05:12" },
+      "plate": { "opened": true, "result": "success", "rule_id": "0039" }
+    }
+  ]
 }
 ```
 
-### 关键源码在哪
+字段要点：
+- `mode: door` 时看 `door`（`chosen` 左/中/右、`result` success/fail）；`mode: plate` 时看 `plate`（`result` success/fail）。
+- **盘子入参从第 1 层开始**：入口层（第 0 层）不会上传，所以 `layer_num` 不会出现 0。
+- `monsters` 是整层集合，层级判定要用它（不是只看 `monster`）。
+- 时间带时区；入库建议统一转 UTC。
 
-**客户端（本仓库）**
+**响应**
+- 成功：HTTP 200，返回任意文本即可；返回体里包含 `duplicate` 字样时，插件会当作「已存在」不重试。
+- 失败/超时：插件自动进入待传队列，稍后重试，所以 4xx/5xx 返回什么都行，别长时间挂住连接。
+
+**入库处理建议**
+1. **去重**：用 `map_id + start_time + 层数 + 怪物集合` 之类做指纹，重复上传直接回 `duplicate`。
+2. **白名单过滤**：不在 `monster_data.json` / `item_whitelist.json` 里的怪物、物品直接丢弃 —— 插件端可能误采集（特殊怪、路人怪、魔晶石之类），过滤放在服务端最省事。
+3. **召唤失败的怪**：不采集、不绑定层级，也不用特殊处理；它们只是不会出现在白名单里。
+4. `contributor` 为空时写 `匿名`；不要存 IP。
+5. 每层一行（任务一行 + 层多行）比整包存 JSON 更好聚合，后面算概率方便。
+
+### 3. 接口二：建议 `GET /recommend.php`
+
+**请求**
+
+| 项 | 说明 |
+|---|---|
+| 参数 `version` | 插件已缓存的 `data_version`；与最新一致时直接回 `{"unchanged":true}` |
+| 参数 `map`（可选） | 只返回这一张图 |
+| 头 `X-Auth-Key` | 与上传同一套签名 |
+| 头 `X-Client-Key` | 编译期注入的客户端密钥（`SecretConfig.ClientKey`）。服务端需配置**同一串**并比对，不一致返回 403 |
+
+**响应结构**
+
+```jsonc
+{
+  "schema": 1,
+  "data_version": "a1b2c3d4",        // 任意稳定指纹（内容变了就变）
+  "generated_at": "2026-11-29T13:40:00Z",
+  "maps": {
+    "G18": {
+      "allowed_monsters": ["金库执宝精", "..."],   // 本图白名单普通怪
+      "allowed_specials": ["黄金猫", "..."],       // 本图白名单特殊怪
+      "allowed_items":    ["暮光宝石", "..."],     // 本图白名单物品（盘子建议用）
+      "monster_freq":     { "金库执宝精": 12 },    // 本图各普通怪全局出现次数（拼 combo 用）
+      "layers": {
+        "1": {
+          // 本层整体：插件在 combo 没命中时会用它兜底
+          "overall_doors": {
+            "左": { "n": 980, "rate": 61.5, "wilson": 0.5902 },
+            "中": { "n": 300, "rate": 58.0, "wilson": 0.5220 },
+            "右": { "n": 277, "rate": 64.3, "wilson": 0.5850 }
+          },
+          "combos": {
+            "金库执宝精": {
+              "n": 12,
+              "best":  { "door": "左", "rate": 66.7, "wilson": 0.39 },
+              "doors": { "左": { "n": 12, "rate": 66.7, "wilson": 0.39 } }
+            }
+          }
+        }
+      },
+      "plate": {
+        "3": {
+          "超级索取猫|暮光宝石": { "n": 5, "judged": 5, "descended": 4, "rate": 80.0, "wilson": 0.49 }
+        }
+      }
+    }
+  }
+}
+```
+
+**combo 键规则（必须和插件一致，否则永远匹配不上）**
+
+- 选门 combo 键：取本层 `monsters` 里**该图全局出现次数最少**的白名单普通怪当代表（并列按名字 Ordinal 比较），后面接特殊怪：每个特殊怪按 `count` 次数重复，用 `+` 连接。
+  例：`金库执宝精+黄金猫`。
+- 盘子 combo 键：`选门 combo 键` + `|` + 该层物品（白名单内的、去重、Ordinal 排序）用 `+` 连接。
+  例：`超级索取猫|暮光宝石`。没有物品时就是 `怪名|`。
+
+**建议怎么算（重要）**
+
+1. 比例别用裸 `wins/n`，用 **Wilson 下界**（95%，z≈1.96）。插件用 `wilson` 判断可信度，阈值默认 0.35。
+2. 样本太少就别硬给：`n`/`judged` 小的时候插件自己会提示「样本不足」；服务端把 `n`、`judged` 如实给出即可。
+3. `combos` 里给不出数据就**不要放这个键**（别塞 `rate: 0` 的占位），插件找不到会回退到该层 `overall_doors`，再没有就提示「数据不足」。
+4. 每层 `overall_doors` 一定要有（该层每个门的样本量 / 比例 / wilson），这是 combo 没命中时的兜底；`overall`（单条最佳门摘要）只在网页展示用，插件不读。
+5. 盘子维度没数据时，整个 `plate` 字段可以不放；插件会区分「没有盘子维度」和「组合不匹配」。
+
+### 4. 需要的静态配置（4 个 JSON）
+
+| 文件 | 最小字段 | 用途 |
+|---|---|---|
+| `maps_v2.json` | `maps[]`：`map_id`、`label`、`zones[]`（`zone`/`mode`/`door_count`/`layer_count`）、`specials[]` | 地图注册、模式判定 |
+| `monster_data.json` | `maps{id:{monsters:[{name,icon}], specials:[{name,icon}]}}` | 怪物白名单 + 图标 |
+| `item_whitelist.json` | `maps{id:{items:[名称]}}` | 物品白名单 |
+| `plate_tiers.json` | `maps{id:{tiers[], final_tier, special_tier, special_layers[], bind{怪名:层级}}}` | 盘子层级判定（`bind` 里放每层代表怪） |
+
+层级判定规则（服务端聚合时用）：
+- 扫描该层 `monsters` 集合，命中 `bind` 里任意一只即算该层级；
+- 第 5 层直接判 `final_tier`；
+- `special_tier`（特殊召唤 / 奇梦）只会出现在第 3、4 层。
+
+### 5. 部署与运维建议
+
+- **环境**：PHP 5.6+（`pdo_sqlite` 或你习惯的数据库）、IIS/Apache/nginx 都行，JSON 文件读写权限要给足。
+- **缓存周期**：聚合脚本用计划任务每 5–15 分钟跑一次，网页和插件的数据延迟就是这个周期。
+- **缓存指纹**：`data_version` 用聚合内容哈希即可，插件靠它判断要不要重新拉。
+- **后台别裸奔**：管理页要么加口令（`password_hash` + session），要么只在内网/IP 白名单开放；上传与建议接口做基本限流（同 IP 每分钟次数）。
+- **备份**：数据库 + `data/*.json` 定期备份，覆盖前存 `*.bak.yyyyMMdd_HHmmss`。
+- **客户端密钥**：`X-Client-Key` 只用于「防止别人白嫖你的数据」，它编译在 DLL 里、能被逆向，所以定位是「提高门槛」而不是强认证；要更强就再叠一层你自己的风控。
+
+### 6. 插件侧对应源码
 
 | 文件 | 职责 |
 |---|---|
-| `FF14TreasureHunterACT/Plugin.cs` | ACT 插件入口、主面板与生命周期 |
-| `LogParser.cs` / `EventProcessor.cs` | 日志行解析与事件分发 |
-| `VaultCollector.cs` | 挖宝状态机：选门 / 盘子层号、**入口层**、开宝箱预检、层级采集 |
-| `VaultAuth.cs` | 上传用的 HMAC `X-Auth-Key` 签名 |
-| `VaultUploader.cs` | 上传、失败进待传队列、自动重试 |
-| `RecommendationManager.cs` | 建议数据拉取 / 缓存、选门与盘子建议生成 |
+| `VaultAuth.cs` | `X-Auth-Key` 签名算法（服务端照抄这个） |
+| `VaultUploader.cs` | 上传、200/`duplicate` 判定、失败进队列重试 |
+| `VaultCollector.cs` | 采集状态机 + 上传 JSON 的组装（字段口径以它为准） |
+| `RecommendationManager.cs` | 请求建议、缓存、combo 键拼接、Wilson 阈值与「数据不足」文案 |
 | `VaultMapRegistry.cs` / `MapConfigManager.cs` | 地图注册与 `maps_v2.json` 同步 |
-| `DataUpdateManager.cs` / `HtmlUpdateManager.cs` / `PluginUpdateManager.cs` | 数据 / 网页 / 插件自更新 |
-| `Database.cs` | 本地 SQLite（历史记录） |
-| `OverlayServer.cs` | 网页面板 HTTP + WebSocket |
-
-**服务器端（独立部署，不随本仓库分发）**
-
-| 文件 | 职责 |
-|---|---|
-| `upload.php` | 校验签名与白名单 → 写入 `tasks` / `layers` |
-| `recommend.php` | 读 `summary.json`，按 `map` / `layer` / 组合键返回概率与样本量 |
-| `update_cache.php` | 聚合统计：选门矩阵、盘子层级、特殊怪、物品出货、贡献者、时间分布 |
-| `lib.php` | 白名单、层级推断（`d_plate_tier_match`）、图标解析、格式化 |
-| `admin.php` | 后台：白名单维护、图标维护、**盘子层级配置**、缓存重建 |
-| `map.php` / `plate.php` / `layer.php` / `items.php` / `index.php` | 站点页面（盘子五层 × 层级概率表、单层明细、物品分析等） |
-
-> 服务器端 PHP 涉及后台口令与推荐服务密钥，出于安全考虑**不在本公开仓库中**。需要自建同款数据站、或想拿这套脚本二次开发，可以开 issue 联系作者。
+| `Plugin.cs` | 各种地址常量（`RecommendUrl` 等） |
 
 ---
 
@@ -523,6 +592,7 @@ FF14TreasureHunterACT/
 | `PluginUpdateManager.cs` | `RemoteBaseUrl` |
 | `DataUpdateManager.cs` | `RemoteBaseUrl` |
 | `HtmlUpdateManager.cs` | `RemoteBaseUrl` |
+| `RecommendationManager.cs` | `RecommendUrl`（建议接口地址） |
 | `Plugin.cs` | 更新失败提示里的下载链接 |
 
 ---
