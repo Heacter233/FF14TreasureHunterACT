@@ -279,7 +279,9 @@ namespace FF14TreasureHunterACT
 
                 // 盘子和选门都采集；判定规则由注册表内置（不可改）
 
-                if (_task != null && _task.ZoneName == zone && _task.MapId == def.MapId) return;   // 同区域重复上报
+                // 同区域重复上报：只按区域名判断（乌兹奈藏宝运河 普通/深层 同名，
+                // 深层是靠「深层」提示切换的，不能被一次 ChangeMap 又打回普通）
+                if (_task != null && _task.ZoneName == zone) return;
 
                 if (_task != null) EndTaskLocked("interrupted");
 
@@ -808,6 +810,7 @@ namespace FF14TreasureHunterACT
 
                 _log?.Invoke("[采集] 第" + _currentLayer + "层选门："
                              + (dir == null ? "方向未知" : dir + "门")
+                             + "（判定码 " + string.Join(":", parts, 3, parts.Length - 3) + "）"
                              + "，等待开门结果（15 秒）");
             }
         }
