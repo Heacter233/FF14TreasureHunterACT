@@ -207,12 +207,15 @@ namespace FF14TreasureHunterACT
                     migrated = true;
                 }
             }
-            // 3) 运河开门通用：成功改由聊天「打开了通往…」确认（273 通配成功会误报）
-            var kaimen = GetRuleById("sys_kaimen_ty");
-            if (kaimen != null && string.IsNullOrEmpty(kaimen.SuccessChatKeywords))
+            // 3) 回滚：曾把运河开门的成功改成「聊天确认」，实测证明通配成功才是对的
+            //    （失败必定先出现 10:20，之后才会出现 4:8 这类码），这里清掉该字段。
+            foreach (var r in Rules)
             {
-                kaimen.SuccessChatKeywords = "打开了通往";
-                migrated = true;
+                if (!string.IsNullOrEmpty(r.SuccessChatKeywords))
+                {
+                    r.SuccessChatKeywords = "";
+                    migrated = true;
+                }
             }
             if (migrated) Save();
 
@@ -265,8 +268,6 @@ namespace FF14TreasureHunterACT
                     SuccessSend = true,
                     SuccessText = "/e 成功<se.8>",
                     SuccessCodes = "",
-                    // 运河开门：273 只给失败特征（10:20），成功要看系统提示「打开了通往…」
-                    SuccessChatKeywords = "打开了通往",
                     UnknownAction = "ignore",
                     NetPrepKeywords = "|7ef|",
                     NetJudgeCategory = "19d"

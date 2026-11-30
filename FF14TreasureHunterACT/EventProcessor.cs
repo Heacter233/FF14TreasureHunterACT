@@ -349,29 +349,6 @@ namespace FF14TreasureHunterACT
                 }
             }
 
-            // ---------- 阶段1.5：聊天确认成功（例如运河开门的「打开了通往…」） ----------
-            if (!string.IsNullOrEmpty(prepContent))
-            {
-                List<PendingPrediction> snapshot2;
-                lock (_lock)
-                {
-                    snapshot2 = _pendingPredictions.FindAll(p =>
-                    {
-                        var rr = _predictionManager.GetRuleById(p.RuleId);
-                        return rr != null && !string.IsNullOrEmpty(rr.SuccessChatKeywords);
-                    });
-                }
-                foreach (var pending in snapshot2)
-                {
-                    var rule = _predictionManager.GetRuleById(pending.RuleId);
-                    if (rule == null) { RemovePending(pending.RuleId); continue; }
-                    if (!ContainsAny(prepContent, rule.SuccessChatKeywords)) continue;
-
-                    ExecutePredictionAction(rule, "success");
-                    RemovePending(pending.RuleId);
-                }
-            }
-
             // ---------- 阶段2：判断（273 行） ----------
             if (evt.EventType == "net_judge")
             {
@@ -405,13 +382,6 @@ namespace FF14TreasureHunterACT
                     {
                         ExecutePredictionAction(rule, "fail");
                     }
-                    else if (!string.IsNullOrEmpty(rule.SuccessChatKeywords))
-                    {
-                        // 成功由聊天消息确认（见阶段 1.5），这里只处理失败；
-                        // 不能通配成功，否则 019D 的杂项交互会被误报成「下去了」。
-                        _logCallback?.Invoke($"[预测] {rule.Name}: 未命中失败码，等待成功提示");
-                        continue;
-                    }
                     else if (successCodes.Count > 0)
                     {
                         bool matched = false;
@@ -433,6 +403,7 @@ namespace FF14TreasureHunterACT
                     else
                     {
                         // 成功特征码为空 = "通配"：只要失败没匹配就算成功（Python 语义）
+                        _logCallback?.Invoke($"[预测] {rule.Name}: 未命中失败码，按成功处理");
                         ExecutePredictionAction(rule, "success");
                     }
 
