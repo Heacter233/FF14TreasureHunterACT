@@ -1,4 +1,4 @@
-﻿// PredictionManager.cs
+// PredictionManager.cs
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -29,6 +29,12 @@ namespace FF14TreasureHunterACT
         [JsonProperty("unknown_action")] public string UnknownAction { get; set; } = "ignore";
         [JsonProperty("net_prep_keywords")] public string NetPrepKeywords { get; set; } = "";
         [JsonProperty("net_judge_category")] public string NetJudgeCategory { get; set; } = "";
+        /// <summary>
+        /// 成功改由聊天消息确认（逗号分隔关键词）。
+        /// 运河系开门就是这样：273 只给「失败」特征，成功要等系统提示「打开了通往…」，
+        /// 所以有值的规则不会因为随便一条 273 就报成功（旧版通配成功会误报）。
+        /// </summary>
+        [JsonProperty("success_chat_keywords")] public string SuccessChatKeywords { get; set; } = "";
     }
 
     /// <summary>
@@ -179,13 +185,33 @@ namespace FF14TreasureHunterACT
         /// <summary>首次运行时加载内置预测规则（对应 Python load_example_rules）</summary>
         public void LoadExampleRules()
         {
-            // ========== 规则迁移：把旧版本的 G18 规则升级到日志可用版本 ==========
+            // ========== 规则迁移 ==========
+            // 1) 旧版 G18 规则：频道/关键词升级到日志可用版本
+            // 2) 旧版瓶装频道码 0939 是错的（游戏里这类提示走 0039 / 0839），
+            //    死抠频道会让「获得了宝物库的钥匙 / 启动了召唤魔法阵」永远匹配不上，
+            //    表现就是这三个图（运河系）的预测完全不触发。
             bool migrated = false;
             var g18Old = GetRuleById("sys_g18_xunmeng");
             if (g18Old != null && g18Old.PrepType == "0939")
             {
                 g18Old.PrepType = "0839";
                 g18Old.PrepKeywords = "潜网巡梦";
+                migrated = true;
+            }
+            foreach (var r in Rules)
+            {
+                if (r.PrepType == null) continue;
+                if (r.PrepType.Trim() == "0939")
+                {
+                    r.PrepType = "0039,0839";
+                    migrated = true;
+                }
+            }
+            // 3) 运河开门通用：成功改由聊天「打开了通往…」确认（273 通配成功会误报）
+            var kaimen = GetRuleById("sys_kaimen_ty");
+            if (kaimen != null && string.IsNullOrEmpty(kaimen.SuccessChatKeywords))
+            {
+                kaimen.SuccessChatKeywords = "打开了通往";
                 migrated = true;
             }
             if (migrated) Save();
@@ -228,7 +254,7 @@ namespace FF14TreasureHunterACT
                     Name = "运河开门通用",
                     Enabled = true,
                     PrepMsg = "00",
-                    PrepType = "0939",
+                    PrepType = "0039,0839",
                     PrepKeywords = "获得了宝物库的钥匙",
                     Timeout = 90,
                     JudgeMsg = "273",
@@ -239,6 +265,8 @@ namespace FF14TreasureHunterACT
                     SuccessSend = true,
                     SuccessText = "/e 成功<se.8>",
                     SuccessCodes = "",
+                    // 运河开门：273 只给失败特征（10:20），成功要看系统提示「打开了通往…」
+                    SuccessChatKeywords = "打开了通往",
                     UnknownAction = "ignore",
                     NetPrepKeywords = "|7ef|",
                     NetJudgeCategory = "19d"
@@ -254,7 +282,7 @@ namespace FF14TreasureHunterACT
                     Name = "盘子通用",
                     Enabled = true,
                     PrepMsg = "00",
-                    PrepType = "0939",
+                    PrepType = "0039,0839",
                     PrepKeywords = "启动了召唤魔法阵",
                     Timeout = 10,
                     JudgeMsg = "273",

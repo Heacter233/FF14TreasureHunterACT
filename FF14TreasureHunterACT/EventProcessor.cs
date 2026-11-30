@@ -316,11 +316,13 @@ namespace FF14TreasureHunterACT
         {
             if (_predictionManager == null || !PredictionEnabled) return;
 
-            // ---------- 阶段1：预备（0839 命中关键词） ----------
-            if (evt.EventType == "map_event")
+            // ---------- 阶段1：预备（命中前置关键词） ----------
+            // 前置提示可能走 0839（系统消息）、0039 / 083E（战利品频道里夹带的提示），
+            // 所以这里不能只看 map_event：只要带内容的聊天事件都参与匹配。
+            // 频道码只作参考，关键词才是硬条件（各版本频道写法不同，死抠会整条链路静默失效）。
+            string prepContent = GetChatContent(evt);
+            if (!string.IsNullOrEmpty(prepContent))
             {
-                string content = evt.Data["content"].ToString();
-
                 foreach (var rule in _predictionManager.Rules)
                 {
                     if (!rule.Enabled) continue;
@@ -332,9 +334,8 @@ namespace FF14TreasureHunterACT
                     }
                     if (alreadyPending) continue;
 
-                    if (!string.IsNullOrEmpty(rule.PrepMsg) && rule.PrepMsg != evt.MessageCode) continue;
-                    if (!string.IsNullOrEmpty(rule.PrepType) && rule.PrepType != evt.TypeCode) continue;
-                    if (!ContainsAny(content, rule.PrepKeywords)) continue;
+                    if (!VaultZone.TypeListMatches(rule.PrepType, evt.TypeCode)) continue;
+                    if (!ContainsAny(prepContent, rule.PrepKeywords)) continue;
 
                     lock (_lock)
                     {
@@ -345,6 +346,29 @@ namespace FF14TreasureHunterACT
                         });
                     }
                     _logCallback?.Invoke($"[预测] 等待判断: {rule.Name}");
+                }
+            }
+
+            // ---------- 阶段1.5：聊天确认成功（例如运河开门的「打开了通往…」） ----------
+            if (!string.IsNullOrEmpty(prepContent))
+            {
+                List<PendingPrediction> snapshot2;
+                lock (_lock)
+                {
+                    snapshot2 = _pendingPredictions.FindAll(p =>
+                    {
+                        var rr = _predictionManager.GetRuleById(p.RuleId);
+                        return rr != null && !string.IsNullOrEmpty(rr.SuccessChatKeywords);
+                    });
+                }
+                foreach (var pending in snapshot2)
+                {
+                    var rule = _predictionManager.GetRuleById(pending.RuleId);
+                    if (rule == null) { RemovePending(pending.RuleId); continue; }
+                    if (!ContainsAny(prepContent, rule.SuccessChatKeywords)) continue;
+
+                    ExecutePredictionAction(rule, "success");
+                    RemovePending(pending.RuleId);
                 }
             }
 
@@ -380,6 +404,13 @@ namespace FF14TreasureHunterACT
                     if (failed)
                     {
                         ExecutePredictionAction(rule, "fail");
+                    }
+                    else if (!string.IsNullOrEmpty(rule.SuccessChatKeywords))
+                    {
+                        // 成功由聊天消息确认（见阶段 1.5），这里只处理失败；
+                        // 不能通配成功，否则 019D 的杂项交互会被误报成「下去了」。
+                        _logCallback?.Invoke($"[预测] {rule.Name}: 未命中失败码，等待成功提示");
+                        continue;
                     }
                     else if (successCodes.Count > 0)
                     {
@@ -686,6 +717,21 @@ namespace FF14TreasureHunterACT
                 if (!string.IsNullOrEmpty(k) && text.Contains(k)) return true;
             }
             return false;
+        }
+
+        /// <summary>取出事件里可用于关键词匹配的聊天正文（没有则返回空）</summary>
+        private static string GetChatContent(ParsedEvent evt)
+        {
+            if (evt == null || evt.Data == null) return "";
+            object v;
+            if (evt.Data.TryGetValue("content", out v) && v != null)
+            {
+                string s = v.ToString();
+                if (!string.IsNullOrEmpty(s)) return s;
+            }
+            // 战利品事件：正文只保留了物品名，用物品名兜底（一般不会命中前置关键词）
+            if (evt.Data.TryGetValue("item_name", out v) && v != null) return v.ToString();
+            return "";
         }
 
         /// <summary>

@@ -91,6 +91,13 @@ namespace FF14TreasureHunterACT
         private int _currentLayer;
         private VaultZone _zone;
 
+        // ---------- 同名区域消歧（乌兹奈藏宝运河：普通 / 深层 共用区域名） ----------
+        // 游戏里普通与深层的 ChangeMap 都报「乌兹奈藏宝运河」，
+        // 只能靠日志里是否出现「深层」字样来区分（老版 Python 就是这么做的）。
+        private const int DeepHintWindowSeconds = 180;
+        private DateTime _deepHintAt = DateTime.MinValue;
+        private string _lastDeepHintText = "";
+
         // 选门阶段
         private bool _doorWaiting;
         private bool _doorPending;
@@ -195,6 +202,43 @@ namespace FF14TreasureHunterACT
         }
 
         // ============================================================
+        // 同名区域消歧
+        // ============================================================
+
+        /// <summary>
+        /// 记录「深层」提示；若当前正在记录普通运河，则升级为运河宝物库深层。
+        /// 必须在 _lock 内调用。
+        /// </summary>
+        private void NoteDeepHintLocked(string content)
+        {
+            _deepHintAt = DateTime.UtcNow;
+            _lastDeepHintText = Shorten(content, 60);
+
+            if (_task == null || _task.MapId != "G10") return;
+
+            var deep = VaultMapRegistry.Find("乌兹奈藏宝运河", VaultMapRegistry.DeepHintKeyword);
+            if (deep == null || deep.MapId != "G10_DEEP") return;
+
+            // 刚进图、还没采到有效层 → 直接改归属，不打断这一趟
+            bool nothingYet = _task.Layers.Count == 0 && (_layer == null || _layer.LayerNum <= 1)
+                              && _currentLayer <= 1;
+
+            if (nothingYet)
+            {
+                _zone = deep;
+                _task.MapId = deep.MapId;
+                _task.DoorCount = deep.DoorCount;
+                _log?.Invoke("[采集] 检测到「深层」→ 本趟改记为 " + deep.Label + "（" + deep.MapId + "）");
+            }
+            else
+            {
+                _log?.Invoke("[采集] 检测到「深层」→ 普通段已结束，另起一趟：" + deep.Label + "（" + deep.MapId + "）");
+                EndTaskLocked("deep_split");
+                StartTaskLocked(deep);
+            }
+        }
+
+        // ============================================================
         // 区域 / 任务
         // ============================================================
 
@@ -205,10 +249,23 @@ namespace FF14TreasureHunterACT
             if (parts.Length < 4) return;
             string zone = parts[3];
 
-            var def = VaultMapRegistry.Find(zone);
+            // 同名区域（乌兹奈藏宝运河）需要看最近有没有「深层」提示
+            double hintAge = (DateTime.UtcNow - _deepHintAt).TotalSeconds;
+            string hint = hintAge <= DeepHintWindowSeconds ? VaultMapRegistry.DeepHintKeyword : null;
+            var def = VaultMapRegistry.Find(zone, hint);
+
+            if (VaultMapRegistry.IsAmbiguous(zone))
+            {
+                _log?.Invoke("[采集] 区域「" + zone + "」有多个归属，按「" + VaultMapRegistry.HintKeywordsOf(zone)
+                             + "」判定 → " + (def == null ? "未收录" : def.Label + "（" + def.MapId + "）"));
+            }
 
             lock (_lock)
             {
+                // 提示词已消费，避免下一趟误判
+                _deepHintAt = DateTime.MinValue;
+                _lastDeepHintText = "";
+
                 if (def == null)
                 {
                     // 离开宝物库或未收录区域
@@ -222,7 +279,7 @@ namespace FF14TreasureHunterACT
 
                 // 盘子和选门都采集；判定规则由注册表内置（不可改）
 
-                if (_task != null && _task.ZoneName == zone) return;   // 同区域重复上报
+                if (_task != null && _task.ZoneName == zone && _task.MapId == def.MapId) return;   // 同区域重复上报
 
                 if (_task != null) EndTaskLocked("interrupted");
 
@@ -364,6 +421,7 @@ namespace FF14TreasureHunterACT
             switch (r)
             {
                 case "bottom": return "下底出图";
+                case "deep_split": return "进入深层（拆分为两趟）";
                 case "finish": return "任务结束";
                 case "leave": return "离开宝物库";
                 case "interrupted": return "新任务打断";
@@ -385,6 +443,13 @@ namespace FF14TreasureHunterACT
 
             lock (_lock)
             {
+                // ---- 同名区域消歧：任何消息里出现「深层」都记一笔（任务无也记，ChangeMap 可能在后） ----
+                if (!string.IsNullOrEmpty(content) &&
+                    content.IndexOf(VaultMapRegistry.DeepHintKeyword, StringComparison.Ordinal) >= 0)
+                {
+                    NoteDeepHintLocked(content);
+                }
+
                 if (_task == null) return;
 
                 // ---- 任务结束 ----
@@ -409,13 +474,18 @@ namespace FF14TreasureHunterACT
                 }
 
                 // ---- 盘子：开阵（规则内置）----
+                // 频道码只作参考：同一句提示在不同版本可能走 0039 / 0839，
+                // 死抠频道会让整条链路静默失效（旧版就是这里对不上）。
                 if (_task.Mode == "plate" && _zone != null)
                 {
-                    bool typeOk = typeCode.Equals(_zone.PrepType, StringComparison.OrdinalIgnoreCase);
-                    bool kwOk = !string.IsNullOrEmpty(_zone.PrepKeywords)
-                                && content.IndexOf(_zone.PrepKeywords, StringComparison.Ordinal) >= 0;
-                    if (typeOk && kwOk)
+                    bool typeMismatch;
+                    if (_zone.IsPrepMatch(typeCode, content, out typeMismatch))
                     {
+                        if (typeMismatch)
+                        {
+                            _log?.Invoke("[采集] 开阵提示频道为 " + typeCode + "（配置 " + _zone.PrepType
+                                         + "），已按关键词命中处理");
+                        }
                         if (_layer != null && !_layer.PlateOpened)
                         {
                             _layer.PlateOpened = true;

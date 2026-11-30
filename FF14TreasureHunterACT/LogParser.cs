@@ -1,4 +1,4 @@
-﻿// LogParser.cs
+// LogParser.cs
 using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
@@ -84,6 +84,10 @@ namespace FF14TreasureHunterACT
                     return ParsePartyMessage(msgCode, typeCode, entity, content, ts, raw);
                 case "0038":
                     return ParseTellMessage(msgCode, typeCode, entity, content, ts, raw);
+                case "08B9":
+                    // 开门成功的系统提示（「打开了通往…」）走这个频道；
+                    // 预测规则需要用聊天确认成功，这里必须解析出来
+                    return ParseChatGeneric(msgCode, typeCode, entity, content, ts, raw);
                 default:
                     return null;
             }
@@ -113,7 +117,22 @@ namespace FF14TreasureHunterACT
                 }
             }
 
-            if (string.IsNullOrEmpty(itemName)) return null;
+            // 不是战利品格式：0039 / 083E 频道里也会走「获得了宝物库的钥匙 / 启动了召唤魔法阵」这类提示，
+            // 不能直接丢掉，否则预测规则的前置条件永远匹配不到。
+            if (string.IsNullOrEmpty(itemName))
+            {
+                var chat = new ParsedEvent
+                {
+                    MessageCode = msgCode,
+                    TypeCode = typeCode,
+                    Timestamp = ts,
+                    RawLog = raw,
+                    EventType = "chat"
+                };
+                chat.Data["entity"] = entity;
+                chat.Data["content"] = content;
+                return chat;
+            }
 
             // 清除 FFXIV 特殊图标字符（整个私用区 U+E000 ~ U+F8FF）
             itemName = System.Text.RegularExpressions.Regex.Replace(
@@ -131,6 +150,7 @@ namespace FF14TreasureHunterACT
             evt.Data["item_name"] = itemName;
             evt.Data["quantity"] = quantity;
             evt.Data["is_others"] = (typeCode == "203E");
+            evt.Data["content"] = content;
             return evt;
         }
 
@@ -170,8 +190,25 @@ namespace FF14TreasureHunterACT
             return evt;
         }
 
+        /// <summary>通用聊天事件：只保留实体与正文，供预测/触发器规则使用</summary>
+        private ParsedEvent ParseChatGeneric(string msgCode, string typeCode, string entity,
+                                             string content, string ts, string raw)
+        {
+            var evt = new ParsedEvent
+            {
+                MessageCode = msgCode,
+                TypeCode = typeCode,
+                Timestamp = ts,
+                RawLog = raw,
+                EventType = "chat"
+            };
+            evt.Data["entity"] = entity;
+            evt.Data["content"] = content;
+            return evt;
+        }
+
         private ParsedEvent ParsePartyMessage(string msgCode, string typeCode, string entity,
-                                               string content, string ts, string raw)
+                                              string content, string ts, string raw)
         {
             var evt = new ParsedEvent
             {
