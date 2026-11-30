@@ -60,10 +60,13 @@ namespace FF14TreasureHunterACT
             @"^\[(\d{2}:\d{2}:\d{2}\.\d{3})\]\s+(\S+)\s+(.*)$", RegexOptions.Compiled);
 
         private const int DoorWaitTimeoutMs = 60000;
-        private const int DoorResultTimeoutMs = 15000;
+        // 开门结果（08B9「打开了通往…」）等待时长：开门动画有时很长，15 秒会误记「未知」
+        private const int DoorResultTimeoutMs = 30000;
         private const int ItemDedupeMs = 2500;
         // 盘子提前判断：开宝箱后等物品报完再推（合并窗口）
         private const int PlatePreCheckDelayMs = 800;
+        // 盘子失败后的观察期：失败可能被「雷/强欲」反转继续下去，等 30 秒再下结论
+        private const int PlateFailWaitMs = 30000;
 
         // 「获得了 X 金币」——盘子层开宝箱的系统金币
         private static readonly Regex GoldRegex =
@@ -108,6 +111,11 @@ namespace FF14TreasureHunterACT
         private Timer _resultTimer;
         private Timer _platePreTimer;
         private VaultLayer _platePreTarget;
+
+        // 盘子失败观察期（失败可能被雷/强欲反转，先不下结论）
+        private bool _plateFailPending;
+        private string _plateFailCode = "";
+        private Timer _plateFailTimer;
 
         // 本层是否还在收集怪物（拿到钥匙后停止）
         private bool _acceptMonsters = true;
@@ -294,6 +302,11 @@ namespace FF14TreasureHunterACT
             CancelTimersLocked();
             ResetDoorFieldsLocked();
 
+            // 新任务清掉上一趟的失败观察期
+            _plateFailPending = false;
+            _plateFailCode = "";
+            CancelPlateFailTimerLocked();
+
             // 战利品口径：单人模式收全部（去黑名单），队伍模式只收队伍 R 点
             _lootSoloMode = ConfigManager.GetBool("detection.single_player_mode", false);
             ReloadLootBlacklist();
@@ -342,6 +355,19 @@ namespace FF14TreasureHunterACT
         private void EndTaskLocked(string reason)
         {
             if (_task == null) return;
+
+            // 失败观察期内结束（离开/下底）：这把就是真失败，先落结果
+            if (_plateFailPending)
+            {
+                _plateFailPending = false;
+                CancelPlateFailTimerLocked();
+                if (_layer != null)
+                {
+                    _layer.PlateResult = "fail";
+                    _layer.PlateRuleId = _zone != null ? _zone.RuleId : "";
+                }
+                _log?.Invoke("[采集] 第" + _currentLayer + "层盘子失败（观察期内结束，确认失败）");
+            }
 
             // 入口层（盘子第0层）不入库：没有怪、必成功，统计上没有意义
             if (_layer != null && _layer.LayerNum >= 1)
@@ -466,6 +492,13 @@ namespace FF14TreasureHunterACT
                     return;
                 }
 
+                // ---- 盘子失败观察期：出现「XXX消失后，发动了上级召唤…」→ 反转成功 ----
+                if (_plateFailPending && _task.Mode == "plate" && IsPlateReverseText(content))
+                {
+                    ReversePlateFailLocked("系统提示：" + Shorten(content, 40));
+                    return;
+                }
+
                 // ---- 盘子：开宝箱（系统金币）→ 提前判断 ----
                 // 时机：拿到本层物品之后、「启动魔法阵 / 操纵潜网巡梦」之前。
                 // 真正推送由合并定时器在 0.8s 后统一做，避免物品还没报完就开始查。
@@ -488,6 +521,8 @@ namespace FF14TreasureHunterACT
                             _log?.Invoke("[采集] 开阵提示频道为 " + typeCode + "（配置 " + _zone.PrepType
                                          + "），已按关键词命中处理");
                         }
+                        // 失败观察期内又开了一次盘子 → 上一把确认失败
+                        if (_plateFailPending) ConfirmPlateFailLocked("失败后重新开阵");
                         if (_layer != null && !_layer.PlateOpened)
                         {
                             _layer.PlateOpened = true;
@@ -838,8 +873,18 @@ namespace FF14TreasureHunterACT
 
                 if (zone.IsFailCode(code))
                 {
-                    _log?.Invoke("[采集] 第" + _currentLayer + "层盘子失败（" + code + "）");
-                    FinalizePlateLocked(false);
+                    // 失败不一定真的失败：摇骰子出雷 / 强欲可能把这一层「反转」继续下去。
+                    // 先挂起 30 秒观察，等到「XXX消失后，发动了上级召唤…」再改判成功。
+                    if (_plateFailPending) return;          // 同一层的重复失败消息，忽略
+
+                    _plateFailPending = true;
+                    _plateFailCode = code;
+                    _acceptMonsters = false;                // 观察期内不收怪（失败怪不算本层）
+                    CancelPlateFailTimerLocked();
+                    _plateFailTimer = new Timer(OnPlateFailTimeout, null, PlateFailWaitMs, Timeout.Infinite);
+
+                    _log?.Invoke("[采集] 第" + _currentLayer + "层盘子失败（" + code
+                                 + "），等待 " + (PlateFailWaitMs / 1000) + " 秒确认是否被反转");
                     return;
                 }
 
@@ -857,6 +902,57 @@ namespace FF14TreasureHunterACT
         /// <summary>
         /// 盘子收尾：成功 → 层号 +1；失败 → 层号不变（同层再次开盘子算新的一次尝试）
         /// </summary>
+        /// <summary>
+        /// 盘子失败观察期结束：没有被反转 → 确认失败。
+        /// </summary>
+        private void OnPlateFailTimeout(object state)
+        {
+            lock (_lock)
+            {
+                if (!_plateFailPending || _task == null || _layer == null) return;
+                _plateFailPending = false;
+                CancelPlateFailTimerLocked();
+                _log?.Invoke("[采集] 第" + _currentLayer + "层盘子失败（观察期结束，确认失败）");
+                FinalizePlateLocked(false);
+            }
+        }
+
+        private void CancelPlateFailTimerLocked()
+        {
+            if (_plateFailTimer != null) { try { _plateFailTimer.Dispose(); } catch { } _plateFailTimer = null; }
+        }
+
+        /// <summary>
+        /// 失败被「反转」的判定：游戏会发「XXX消失后，发动了上级召唤，YYY出现了」这类系统消息。
+        /// </summary>
+        private static bool IsPlateReverseText(string content)
+        {
+            if (string.IsNullOrEmpty(content)) return false;
+            if (content.IndexOf("召唤", StringComparison.Ordinal) < 0) return false;
+            return content.IndexOf("消失后", StringComparison.Ordinal) >= 0
+                || content.IndexOf("发动了", StringComparison.Ordinal) >= 0;
+        }
+
+        /// <summary>失败被反转 → 改判成功并进入下一层。必须在 _lock 内调用。</summary>
+        private void ReversePlateFailLocked(string reason)
+        {
+            if (!_plateFailPending) return;
+            _plateFailPending = false;
+            CancelPlateFailTimerLocked();
+            _log?.Invoke("[采集] 第" + _currentLayer + "层盘子失败后被反转（" + reason + "），按成功继续");
+            FinalizePlateLocked(true);
+        }
+
+        /// <summary>确认失败（例如失败后又重新开了一次盘子）。必须在 _lock 内调用。</summary>
+        private void ConfirmPlateFailLocked(string reason)
+        {
+            if (!_plateFailPending) return;
+            _plateFailPending = false;
+            CancelPlateFailTimerLocked();
+            _log?.Invoke("[采集] 第" + _currentLayer + "层盘子失败（" + reason + "）");
+            FinalizePlateLocked(false);
+        }
+
         private void FinalizePlateLocked(bool success)
         {
             if (_task == null || _layer == null) return;
