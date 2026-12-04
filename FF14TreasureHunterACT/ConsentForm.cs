@@ -167,7 +167,11 @@ namespace FF14TreasureHunterACT
                 "\\pard\\li240\\sb0\\sa2\\f0\\fs20 · \\b 采集的数据不做任何商业用途\\b0，不出售、不提供给第三方\\par " +
                 "\\pard\\li240\\sb0\\sa2\\f0\\fs20 · 上传内容匿名汇总，网站只展示统计结果，不展示个人记录\\par " +
                 "\\pard\\sb10\\sa4\\f0\\fs20 如果不同意，直接点「拒绝」即可，插件功能不受任何影响。\\par " +
-                "\\pard\\sb0\\sa0\\f0\\fs20 你随时可以在主界面取消勾选，立即停止采集与上传。\\par";
+                "\\pard\\sb0\\sa2\\f0\\fs20 你随时可以在主界面取消勾选，立即停止采集与上传。\\par " +
+                "\\pard\\sb10\\sa4\\f0\\fs20\\b 关于记忆：\\b0\\par " +
+                "\\pard\\li240\\sb0\\sa2\\f0\\fs20 · 你的选择与昵称会写入本机配置文件（settings.json，另存一份 vault_consent.json），\\par " +
+                "\\pard\\li240\\sb0\\sa2\\f0\\fs20   插件更新、ACT 更新或重装插件后都会自动恢复，不需要重新勾选/填写\\par " +
+                "\\pard\\li240\\sb0\\sa2\\f0\\fs20 · 想反悔：取消勾选即停止采集；也可以直接删掉上面两个文件，等于重置为「未授权」\\par";
 
             return @"{\rtf1\ansi\ansicpg936\deff0{\fonttbl{\f0\fnil\fcharset134 Microsoft YaHei;}}" + body + "}";
         }

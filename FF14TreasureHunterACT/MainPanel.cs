@@ -100,6 +100,17 @@ namespace FF14TreasureHunterACT
         public MainPanel()
         {
             InitializeUI();
+
+            // 配置从哪来的：正常情况下为空；恢复/重置过就说明原因，别让用户以为是插件抽风
+            if (!string.IsNullOrEmpty(ConfigManager.LastLoadNote))
+                AppendLog("[配置] " + ConfigManager.LastLoadNote);
+
+            if (ConfigManager.GetBool("vault.consent_given", false))
+            {
+                string nick = ConfigManager.GetString("vault.nickname", "");
+                AppendLog("[采集] 已恢复上次的贡献授权" +
+                          (string.IsNullOrEmpty(nick) ? "（匿名）" : "（昵称：" + nick + "）"));
+            }
         }
 
         // ============ UI 构建 ============
