@@ -99,6 +99,7 @@ namespace FF14TreasureHunterACT
         // 只能靠日志里是否出现「深层」字样来区分（老版 Python 就是这么做的）。
         private const int DeepHintWindowSeconds = 180;
         private DateTime _deepHintAt = DateTime.MinValue;
+        private bool _deepHintFromItem = false;
         private string _lastDeepHintText = "";
 
         // 选门阶段
@@ -214,35 +215,27 @@ namespace FF14TreasureHunterACT
         // ============================================================
 
         /// <summary>
-        /// 记录「深层」提示；若当前正在记录普通运河，则升级为运河宝物库深层。
+        /// 记录「深层」提示：**只记时间戳，不做切换**。
+        ///
+        /// 为什么不能见到提示就切：
+        /// 普通运河里摸到战利品「深层传送魔纹的地图」时，物品名本身就带「深层」，
+        /// 但人还在普通层里；真正的换图要等玩家用掉道具后的 ChangeMap。
+        /// 旧逻辑在这里直接 EndTask + StartTask，等于把一趟普通砍成
+        /// 「普通 4 层 + 假的深层 N 层」，后面的 2 门数据全被算到 3 门的深层头上。
+        ///
+        /// 现在只记时间，交给 HandleChangeMap 在真的换图时说话。
         /// 必须在 _lock 内调用。
         /// </summary>
-        private void NoteDeepHintLocked(string content)
+        private void RecordDeepHintLocked(string content, bool fromLoot)
         {
             _deepHintAt = DateTime.UtcNow;
+            _deepHintFromItem = fromLoot;
             _lastDeepHintText = Shorten(content, 60);
 
-            if (_task == null || _task.MapId != "G10") return;
-
-            var deep = VaultMapRegistry.Find("乌兹奈藏宝运河", VaultMapRegistry.DeepHintKeyword);
-            if (deep == null || deep.MapId != "G10_DEEP") return;
-
-            // 刚进图、还没采到有效层 → 直接改归属，不打断这一趟
-            bool nothingYet = _task.Layers.Count == 0 && (_layer == null || _layer.LayerNum <= 1)
-                              && _currentLayer <= 1;
-
-            if (nothingYet)
+            if (_task != null && _task.MapId == "G10")
             {
-                _zone = deep;
-                _task.MapId = deep.MapId;
-                _task.DoorCount = deep.DoorCount;
-                _log?.Invoke("[采集] 检测到「深层」→ 本趟改记为 " + deep.Label + "（" + deep.MapId + "）");
-            }
-            else
-            {
-                _log?.Invoke("[采集] 检测到「深层」→ 普通段已结束，另起一趟：" + deep.Label + "（" + deep.MapId + "）");
-                EndTaskLocked("deep_split");
-                StartTaskLocked(deep);
+                _log?.Invoke("[采集] 收到「深层」提示（" + (fromLoot ? "战利品" : "系统消息")
+                             + "），等下一次同区域换图再判定");
             }
         }
 
@@ -257,22 +250,25 @@ namespace FF14TreasureHunterACT
             if (parts.Length < 4) return;
             string zone = parts[3];
 
-            // 同名区域（乌兹奈藏宝运河）需要看最近有没有「深层」提示
-            double hintAge = (DateTime.UtcNow - _deepHintAt).TotalSeconds;
-            string hint = hintAge <= DeepHintWindowSeconds ? VaultMapRegistry.DeepHintKeyword : null;
-            var def = VaultMapRegistry.Find(zone, hint);
-
-            if (VaultMapRegistry.IsAmbiguous(zone))
-            {
-                _log?.Invoke("[采集] 区域「" + zone + "」有多个归属，按「" + VaultMapRegistry.HintKeywordsOf(zone)
-                             + "」判定 → " + (def == null ? "未收录" : def.Label + "（" + def.MapId + "）"));
-            }
-
             lock (_lock)
             {
+                // 同名区域（乌兹奈藏宝运河）需要看最近有没有「深层」提示。
+                // 提示只在这次换图上生效一次，随后清掉。
+                double hintAge = (DateTime.UtcNow - _deepHintAt).TotalSeconds;
+                bool hasDeepHint = hintAge <= DeepHintWindowSeconds;
+                string hint = hasDeepHint ? VaultMapRegistry.DeepHintKeyword : null;
+                var def = VaultMapRegistry.Find(zone, hint);
+
+                if (VaultMapRegistry.IsAmbiguous(zone))
+                {
+                    _log?.Invoke("[采集] 区域「" + zone + "」有多个归属，按「" + VaultMapRegistry.HintKeywordsOf(zone)
+                                 + "」判定 → " + (def == null ? "未收录" : def.Label + "（" + def.MapId + "）"));
+                }
+
                 // 提示词已消费，避免下一趟误判
                 _deepHintAt = DateTime.MinValue;
                 _lastDeepHintText = "";
+                _deepHintFromItem = false;
 
                 if (def == null)
                 {
@@ -288,8 +284,33 @@ namespace FF14TreasureHunterACT
                 // 盘子和选门都采集；判定规则由注册表内置（不可改）
 
                 // 同区域重复上报：只按区域名判断（乌兹奈藏宝运河 普通/深层 同名，
-                // 深层是靠「深层」提示切换的，不能被一次 ChangeMap 又打回普通）
-                if (_task != null && _task.ZoneName == zone) return;
+                // 深层是靠「深层」提示切换的，不能被一次 ChangeMap 又打回普通）。
+                // 但「普通 → 深层」本身也是一条同区域 ChangeMap，必须在这里处理，
+                // 否则只能靠提示词提前切（那就又会把「摸到深层传送魔纹」误判成进深层）。
+                if (_task != null && _task.ZoneName == zone)
+                {
+                    if (hasDeepHint && _task.MapId == "G10" && def.MapId == "G10_DEEP")
+                    {
+                        bool nothingYet = _task.Layers.Count == 0 && _currentLayer <= 1;
+
+                        if (nothingYet)
+                        {
+                            _zone = def;
+                            _task.MapId = def.MapId;
+                            _task.DoorCount = def.DoorCount;
+                            _log?.Invoke("[采集] 同区域换图 + 「深层」提示 → 本趟改记为 "
+                                         + def.Label + "（" + def.MapId + "）");
+                        }
+                        else
+                        {
+                            _log?.Invoke("[采集] 同区域换图 + 「深层」提示 → 普通段结束，另起一趟："
+                                         + def.Label + "（" + def.MapId + "）");
+                            EndTaskLocked("deep_split");
+                            StartTaskLocked(def);
+                        }
+                    }
+                    return;
+                }
 
                 if (_task != null) EndTaskLocked("interrupted");
 
@@ -355,6 +376,11 @@ namespace FF14TreasureHunterACT
         private void EndTaskLocked(string reason)
         {
             if (_task == null) return;
+
+            // 这一趟结束了，残留的「深层」提示不能带去下一趟
+            _deepHintAt = DateTime.MinValue;
+            _lastDeepHintText = "";
+            _deepHintFromItem = false;
 
             // 失败观察期内结束（离开/下底）：这把就是真失败，先落结果
             if (_plateFailPending)
@@ -471,11 +497,13 @@ namespace FF14TreasureHunterACT
 
             lock (_lock)
             {
-                // ---- 同名区域消歧：任何消息里出现「深层」都记一笔（任务无也记，ChangeMap 可能在后） ----
+                // ---- 同名区域消歧：只记录「深层」提示（不在这里切换，见 RecordDeepHintLocked） ----
                 if (!string.IsNullOrEmpty(content) &&
                     content.IndexOf(VaultMapRegistry.DeepHintKeyword, StringComparison.Ordinal) >= 0)
                 {
-                    NoteDeepHintLocked(content);
+                    bool isLootChannel = typeCode.Equals("0039", StringComparison.OrdinalIgnoreCase)
+                                      || typeCode.Equals("083E", StringComparison.OrdinalIgnoreCase);
+                    RecordDeepHintLocked(content, isLootChannel);
                 }
 
                 if (_task == null) return;
