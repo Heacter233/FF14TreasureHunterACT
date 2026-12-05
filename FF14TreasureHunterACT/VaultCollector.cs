@@ -91,6 +91,8 @@ namespace FF14TreasureHunterACT
 
         private VaultTask _task;
         private VaultLayer _layer;
+        /// <summary>本趟开始时刻（UTC，机器时间）：判断「刚进图」用</summary>
+        private DateTime _taskStartedUtc = DateTime.MinValue;
         private int _currentLayer;
         private VaultZone _zone;
 
@@ -98,6 +100,9 @@ namespace FF14TreasureHunterACT
         // 游戏里普通与深层的 ChangeMap 都报「乌兹奈藏宝运河」，
         // 只能靠日志里是否出现「深层」字样来区分（老版 Python 就是这么做的）。
         private const int DeepHintWindowSeconds = 180;
+        // 刚进图多少秒内出现的「深层」系统消息，可以认定为“这一趟其实在深层”
+        // （进深层时区域名不变，但游戏会在进图后十几秒发一条带「深层」的任务/系统消息）
+        private const int DeepEntryWindowSeconds = 90;
         private DateTime _deepHintAt = DateTime.MinValue;
         private bool _deepHintFromItem = false;
         private string _lastDeepHintText = "";
@@ -232,11 +237,38 @@ namespace FF14TreasureHunterACT
             _deepHintFromItem = fromLoot;
             _lastDeepHintText = Shorten(content, 60);
 
-            if (_task != null && _task.MapId == "G10")
+            if (_task == null || _task.MapId != "G10") return;
+
+            // 战利品频道里的「深层」（深层传送魔纹的地图）只能算线索：
+            // 拿在手上不代表已经进深层，等真正的换图再说。
+            if (fromLoot)
             {
-                _log?.Invoke("[采集] 收到「深层」提示（" + (fromLoot ? "战利品" : "系统消息")
-                             + "），等下一次同区域换图再判定");
+                _log?.Invoke("[采集] 收到「深层」提示（战利品），等下一次同区域换图再判定");
+                return;
             }
+
+            // 系统消息 + 刚进图 + 还没有定稿的层 → 这一趟其实就在深层。
+            // 进深层时 ChangeMap 报的区域名和普通完全一样，游戏是在进图之后
+            // 才发「…深层…」这条消息的（实测 10~30 秒），所以只能在这里补判。
+            double age = (DateTime.UtcNow - _taskStartedUtc).TotalSeconds;
+            bool young = age <= DeepEntryWindowSeconds;
+            bool nothingYet = _task.Layers.Count == 0 && _currentLayer <= 1;
+
+            if (young && nothingYet)
+            {
+                var deep = VaultMapRegistry.Find("乌兹奈藏宝运河", VaultMapRegistry.DeepHintKeyword);
+                if (deep != null && deep.MapId == "G10_DEEP")
+                {
+                    _zone = deep;
+                    _task.MapId = deep.MapId;
+                    _task.DoorCount = deep.DoorCount;
+                    _log?.Invoke("[采集] 进图后用「深层」提示确认 → 本趟改记为 "
+                                 + deep.Label + "（" + deep.MapId + "）");
+                    return;
+                }
+            }
+
+            _log?.Invoke("[采集] 收到「深层」提示（系统消息），等下一次同区域换图再判定");
         }
 
         // ============================================================
@@ -346,6 +378,7 @@ namespace FF14TreasureHunterACT
             };
             _currentLayer = def.Mode == "plate" ? 0 : 1;
             _layer = new VaultLayer { LayerNum = _currentLayer };
+            _taskStartedUtc = DateTime.UtcNow;
             _acceptMonsters = true;
             _coords.Clear();
 
