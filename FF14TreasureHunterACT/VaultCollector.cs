@@ -129,6 +129,10 @@ namespace FF14TreasureHunterACT
         // 门坐标（entityId → PosX）
         private readonly Dictionary<string, double> _coords =
             new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        // 每条坐标的观测时刻：进图前生成的门口实体不能被「开始记录」清掉（否则第 1 层没方向）
+        private readonly Dictionary<string, DateTime> _coordAt =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private const int DoorCoordMaxAgeSeconds = 180;
 
         // 物品去重
         private readonly Dictionary<string, DateTime> _recentItems =
@@ -380,7 +384,9 @@ namespace FF14TreasureHunterACT
             _layer = new VaultLayer { LayerNum = _currentLayer };
             _taskStartedUtc = DateTime.UtcNow;
             _acceptMonsters = true;
-            _coords.Clear();
+            // 不能整体清空：进图时门口实体往往在 ChangeMap 之前就已经 261 Add 过了，
+            // 清掉会让第 1 层的选门方向永远是未知（G17 实测只有 6% 的层有方向）。
+            PruneCoordsLocked();
 
             // 盘子玩法：刚进图没有怪、第一次启动魔法阵/潜网巡梦是必成功的「入口层（第0层）」，
             // 这一层不计入统计、不上传、不推建议；真正第 1 层从入口过渡之后开始。
@@ -444,7 +450,7 @@ namespace FF14TreasureHunterACT
             _zone = null;
             CancelTimersLocked();
             ResetDoorFieldsLocked();
-            _coords.Clear();
+            PruneCoordsLocked();
 
             _log?.Invoke("[采集] 结束记录：" + ReasonText(reason) + "，共 " + finished.Layers.Count + " 层");
 
@@ -853,9 +859,36 @@ namespace FF14TreasureHunterACT
 
             lock (_lock)
             {
-                if (_task == null) return;
-                if (_coords.Count > 500) _coords.Clear();   // 防御性上限
+                // 不要求「正在记录」：进图时门口实体往往在 ChangeMap 之前就已经 Add 过了，
+                // 那时候还没有 task。丢掉它们会直接导致第 1 层选门方向永远是未知。
+                if (_coords.Count > 800) PruneCoordsLocked(true);   // 防御性上限
                 _coords[entityId] = posX.Value;
+                _coordAt[entityId] = DateTime.UtcNow;
+            }
+        }
+
+        /// <summary>
+        /// 清掉过期的门坐标。必须保留「最近两分钟内」的条目：
+        /// 进图时门口实体是在 ChangeMap 之前 Add 的，整体清空会让第 1 层的方向永远缺失。
+        /// </summary>
+        private void PruneCoordsLocked(bool force = false)
+        {
+            DateTime cutoff = DateTime.UtcNow.AddSeconds(-DoorCoordMaxAgeSeconds);
+            var stale = new List<string>();
+            foreach (var kv in _coordAt)
+            {
+                if (kv.Value < cutoff) stale.Add(kv.Key);
+            }
+            foreach (var key in stale)
+            {
+                _coords.Remove(key);
+                _coordAt.Remove(key);
+            }
+            // 极端情况（实体疯狂刷新）下兜底：仍然超量就整体丢掉重来
+            if (force && _coords.Count > 800)
+            {
+                _coords.Clear();
+                _coordAt.Clear();
             }
         }
 
@@ -1063,17 +1096,30 @@ namespace FF14TreasureHunterACT
             if (_glowDirection != null) return _glowDirection;
 
             double posX;
+            DateTime seenAt;
             if (!string.IsNullOrEmpty(entityId) && _coords.TryGetValue(entityId, out posX))
             {
-                if (posX > 15) return "右";
-                if (posX < -15) return "左";
-                if (posX >= -2 && posX <= 2) return "中";
-                _log?.Invoke("[采集] PosX=" + posX.ToString("0.##", CultureInfo.InvariantCulture)
-                             + " 超出预期范围，方向记为未知");
+                bool fresh = !_coordAt.TryGetValue(entityId, out seenAt)
+                             || (DateTime.UtcNow - seenAt).TotalSeconds <= DoorCoordMaxAgeSeconds;
+
+                if (fresh)
+                {
+                    // 带上坐标：出问题时能直接看出是“坐标反了”还是“实体取错了”
+                    string x = posX.ToString("0.#", CultureInfo.InvariantCulture);
+                    if (posX > 15) { _log?.Invoke("[采集] 门坐标 X=" + x + " → 右"); return "右"; }
+                    if (posX < -15) { _log?.Invoke("[采集] 门坐标 X=" + x + " → 左"); return "左"; }
+                    if (posX >= -2 && posX <= 2) { _log?.Invoke("[采集] 门坐标 X=" + x + " → 中"); return "中"; }
+                    _log?.Invoke("[采集] 门坐标 X=" + x + " 超出预期范围，方向记为未知");
+                }
+                else
+                {
+                    _log?.Invoke("[采集] 门坐标已过期（实体 " + Shorten(entityId, 10) + "），方向记为未知");
+                }
             }
             else
             {
-                _log?.Invoke("[采集] 未找到门坐标，方向记为未知（可能需补充 34 门实体规则）");
+                _log?.Invoke("[采集] 未找到门坐标（实体 " + Shorten(entityId, 10) + "，缓存 "
+                             + _coords.Count + " 条），方向记为未知");
             }
 
             return null;
