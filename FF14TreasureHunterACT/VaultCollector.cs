@@ -106,6 +106,8 @@ namespace FF14TreasureHunterACT
         private DateTime _deepHintAt = DateTime.MinValue;
         private bool _deepHintFromItem = false;
         private string _lastDeepHintText = "";
+        /// <summary>「维护中，暂停收录」提示的节流时间（避免每次换图都刷日志）</summary>
+        private DateTime _pausedNoticeAt = DateTime.MinValue;
 
         // 选门阶段
         private bool _doorWaiting;
@@ -313,6 +315,19 @@ namespace FF14TreasureHunterACT
                     {
                         _log?.Invoke("[采集] 离开宝物库（" + zone + "），结束当前记录");
                         EndTaskLocked("leave");
+                    }
+                    return;
+                }
+
+                // 暂停收录的地图（G17 玩法改版）：不建记录、不上传，只提示一次
+                if (def.Paused)
+                {
+                    if (_task != null) EndTaskLocked("leave");
+                    if (_pausedNoticeAt == DateTime.MinValue ||
+                        (DateTime.UtcNow - _pausedNoticeAt).TotalSeconds > 30)
+                    {
+                        _pausedNoticeAt = DateTime.UtcNow;
+                        _log?.Invoke("[采集] " + def.Label + "（" + def.MapId + "）维护中，暂停收录：本趟不记录、不上传");
                     }
                     return;
                 }
