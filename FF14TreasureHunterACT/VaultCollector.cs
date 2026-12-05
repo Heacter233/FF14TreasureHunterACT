@@ -27,6 +27,8 @@ namespace FF14TreasureHunterACT
         public string PlateResult;      // success / fail / unknown
         public string PlateRuleId;      // 判定所用规则
         public bool PlatePreCheckFired; // 本次尝试是否已经提前推过建议（判定前）
+        /// <summary>本层出现过「召唤式变动」（层级变化）</summary>
+        public bool Transformed;
     }
 
     /// <summary>一次挖宝任务</summary>
@@ -66,7 +68,7 @@ namespace FF14TreasureHunterACT
         // 盘子提前判断：开宝箱后等物品报完再推（合并窗口）
         private const int PlatePreCheckDelayMs = 800;
         // 盘子失败后的观察期：失败可能被「雷/强欲」反转继续下去，等 30 秒再下结论
-        private const int PlateFailWaitMs = 30000;
+        private const int PlateFailWaitMs = 90000;   // 雷/强欲反转可能要 40 秒以上才出现
 
         // 「获得了 X 金币」——盘子层开宝箱的系统金币
         private static readonly Regex GoldRegex =
@@ -134,6 +136,10 @@ namespace FF14TreasureHunterACT
         // 每条坐标的观测时刻：进图前生成的门口实体不能被「开始记录」清掉（否则第 1 层没方向）
         private readonly Dictionary<string, DateTime> _coordAt =
             new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        // 「宝物库的门」实体（Name 含“门”）的精确坐标：用于按同房间门对定左右
+        private readonly Dictionary<string, DoorMark> _doors =
+            new Dictionary<string, DoorMark>(StringComparer.OrdinalIgnoreCase);
+        // 门是上一层刚开时就生成的，可能要 5 分钟才用到，不能按 180 秒裁掉
         private const int DoorCoordMaxAgeSeconds = 180;
 
         // 物品去重
@@ -562,6 +568,13 @@ namespace FF14TreasureHunterACT
 
                 if (_task == null) return;
 
+                // ---- 召唤式变动（层级变化）：打标签，供统计「第几层开始变动」 ----
+                if (!_layer.Transformed && IsTransformText(content))
+                {
+                    _layer.Transformed = true;
+                    _log?.Invoke("[采集] 第" + _currentLayer + "层出现「变动」（层级变化）");
+                }
+
                 // ---- 任务结束 ----
                 if (content.IndexOf("最终闸区的封锁解除了", StringComparison.Ordinal) >= 0)
                 {
@@ -625,7 +638,9 @@ namespace FF14TreasureHunterACT
                     return;
                 }
 
-                // ---- 保送门（0839 含左/中/右）----
+                // ---- 保送门提示（0839 含左/中/右）----
+                // 这只是「哪扇门会发光」，不是玩家选了哪扇；以前在这里直接判整层通过，
+                // 会把还没选的层提前记成 success，必须等真实的 273 选门。
                 if (typeCode.Equals("0839", StringComparison.OrdinalIgnoreCase))
                 {
                     string dir = null;
@@ -636,8 +651,7 @@ namespace FF14TreasureHunterACT
                     if (dir != null && _doorWaiting)
                     {
                         _glowDirection = dir;
-                        _log?.Invoke("[采集] 第" + _currentLayer + "层保送门：" + dir);
-                        FinalizeLayerLocked(dir, "success", true);
+                        _log?.Invoke("[采集] 第" + _currentLayer + "层发光门：" + dir + "（等真实选门）");
                         return;
                     }
                 }
@@ -853,21 +867,45 @@ namespace FF14TreasureHunterACT
         {
             var parts = payload.Split(':');
             // 105:Add:实体ID:Key:Value:Key:Value...
-            if (parts.Length < 6) return;
-            if (!parts[1].Equals("Add", StringComparison.OrdinalIgnoreCase)) return;
+            if (parts.Length < 4) return;
 
+            string kind = parts[1];
             string entityId = parts[2];
             if (string.IsNullOrEmpty(entityId)) return;
 
-            double? posX = null;
+            // 实体消失 → 立刻回收，避免拿到旧坐标
+            if (kind.Equals("Remove", StringComparison.OrdinalIgnoreCase))
+            {
+                lock (_lock)
+                {
+                    _coords.Remove(entityId);
+                    _coordAt.Remove(entityId);
+                    _doors.Remove(entityId);
+                }
+                return;
+            }
+
+            if (!kind.Equals("Add", StringComparison.OrdinalIgnoreCase) || parts.Length < 6) return;
+
+            double? posX = null, posY = null, posZ = null;
+            string name = "";
             for (int i = 3; i + 1 < parts.Length; i += 2)
             {
-                if (parts[i].Equals("PosX", StringComparison.OrdinalIgnoreCase))
+                double v;
+                switch (parts[i])
                 {
-                    double v;
-                    if (double.TryParse(parts[i + 1], NumberStyles.Float,
-                                        CultureInfo.InvariantCulture, out v))
-                        posX = v;
+                    case "PosX":
+                        if (double.TryParse(parts[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out v)) posX = v;
+                        break;
+                    case "PosY":
+                        if (double.TryParse(parts[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out v)) posY = v;
+                        break;
+                    case "PosZ":
+                        if (double.TryParse(parts[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out v)) posZ = v;
+                        break;
+                    case "Name":
+                        name = parts[i + 1];
+                        break;
                 }
             }
             if (!posX.HasValue) return;
@@ -879,7 +917,56 @@ namespace FF14TreasureHunterACT
                 if (_coords.Count > 800) PruneCoordsLocked(true);   // 防御性上限
                 _coords[entityId] = posX.Value;
                 _coordAt[entityId] = DateTime.UtcNow;
+
+                // 「宝物库的门」是选门交互的真实对象，带精确坐标；
+                // G17 第 3/4 区的门不在原点两侧（135/184、-221/-172），固定阈值判不出来，
+                // 必须靠同房间两扇门的相对位置来定左右。
+                if (!string.IsNullOrEmpty(name) && name.IndexOf("门", StringComparison.Ordinal) >= 0
+                    && posY.HasValue && posZ.HasValue)
+                {
+                    _doors[entityId] = new DoorMark
+                    {
+                        X = posX.Value,
+                        Y = posY.Value,
+                        Z = posZ.Value,
+                        At = DateTime.UtcNow,
+                        Name = name
+                    };
+                }
             }
+        }
+
+        /// <summary>门的坐标（261 Add 里 Name 含「门」的对象）</summary>
+        private class DoorMark
+        {
+            public double X, Y, Z;
+            public DateTime At;
+            public string Name = "";
+        }
+
+        /// <summary>按同房间的门对判定方向：X 最小=左，最大=右，中间=中</summary>
+        private string ResolveByDoorPairLocked(string entityId, DoorMark self)
+        {
+            var siblings = new List<KeyValuePair<string, DoorMark>>();
+            foreach (var kv in _doors)
+            {
+                var d = kv.Value;
+                if (Math.Abs(d.Y - self.Y) > 5 || Math.Abs(d.Z - self.Z) > 5) continue;
+                if (Math.Abs(d.X - self.X) > 80) continue;
+                siblings.Add(kv);
+            }
+            if (siblings.Count < 2) return null;
+
+            siblings.Sort((a, b) => a.Value.X.CompareTo(b.Value.X));
+            int idx = siblings.FindIndex(kv => string.Equals(kv.Key, entityId, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0) return null;
+
+            string dir = idx == 0 ? "左" : (idx == siblings.Count - 1 ? "右" : "中");
+            _log?.Invoke("[采集] 门坐标 X=" + self.X.ToString("0.#", CultureInfo.InvariantCulture)
+                         + "（同房间 " + siblings.Count + " 扇门："
+                         + string.Join(" / ", siblings.ConvertAll(k => k.Value.X.ToString("0.#", CultureInfo.InvariantCulture)).ToArray())
+                         + "）→ " + dir);
+            return dir;
         }
 
         /// <summary>
@@ -904,6 +991,18 @@ namespace FF14TreasureHunterACT
             {
                 _coords.Clear();
                 _coordAt.Clear();
+            }
+
+            // 门单独按 15 分钟回收：它在上一层开局就生成，可能几分钟后才被选
+            DateTime doorCutoff = DateTime.UtcNow.AddMinutes(-15);
+            if (_doors.Count > 0)
+            {
+                var staleDoors = new List<string>();
+                foreach (var kv in _doors)
+                {
+                    if (kv.Value.At < doorCutoff) staleDoors.Add(kv.Key);
+                }
+                foreach (var key in staleDoors) _doors.Remove(key);
             }
         }
 
@@ -1042,6 +1141,21 @@ namespace FF14TreasureHunterACT
                 || content.IndexOf("发动了", StringComparison.Ordinal) >= 0;
         }
 
+        /// <summary>是否「召唤式变动」（层级变化）：G10/G12/G14 盘子有，G18 没有</summary>
+        private static bool IsTransformText(string content)
+        {
+            if (string.IsNullOrEmpty(content)) return false;
+            string kw = null;
+            try { kw = ConfigManager.GetString("vault.transform_keyword", ""); } catch { }
+            if (string.IsNullOrEmpty(kw)) kw = "发动了召唤式变动";
+            foreach (var one in kw.Split(','))
+            {
+                string k = one.Trim();
+                if (k.Length > 0 && content.IndexOf(k, StringComparison.Ordinal) >= 0) return true;
+            }
+            return false;
+        }
+
         /// <summary>失败被反转 → 改判成功并进入下一层。必须在 _lock 内调用。</summary>
         private void ReversePlateFailLocked(string reason)
         {
@@ -1105,11 +1219,23 @@ namespace FF14TreasureHunterACT
             CancelTimersLocked();
             ResetDoorFieldsLocked();
         }
-        /// <summary>方向判定：保送 &gt; 261 坐标</summary>
+        /// <summary>方向判定：同房间门对（最可靠）&gt; 保送提示 &gt; 261 坐标阈值</summary>
         private string ResolveDirectionLocked(string entityId)
         {
+            // 1) 门实体：按同房间的门对排序（X 最小=左、最大=右、中间=中）
+            DoorMark door;
+            if (!string.IsNullOrEmpty(entityId) && _doors.TryGetValue(entityId, out door))
+            {
+                string rel = ResolveByDoorPairLocked(entityId, door);
+                if (rel != null) return rel;
+                _log?.Invoke("[采集] 门坐标 X=" + door.X.ToString("0.#", CultureInfo.InvariantCulture)
+                             + " 但同房间只找到这一扇，改用兜底判定");
+            }
+
+            // 2) 保送提示（发光门）
             if (_glowDirection != null) return _glowDirection;
 
+            // 3) 老地图：门就在原点两侧，用固定阈值
             double posX;
             DateTime seenAt;
             if (!string.IsNullOrEmpty(entityId) && _coords.TryGetValue(entityId, out posX))
@@ -1180,12 +1306,7 @@ namespace FF14TreasureHunterACT
             {
                 if (!_doorWaiting || _task == null) return;
 
-                if (_glowDirection != null)
-                {
-                    FinalizeLayerLocked(_glowDirection, "success", true);
-                    return;
-                }
-
+                // 60 秒没等到 273：不能拿「发光门」顶替玩家选择，按未知结束
                 _log?.Invoke("[采集] 第" + _currentLayer + "层等待选门超时");
                 FinalizeLayerLocked(null, null, false);
             }
@@ -1379,7 +1500,8 @@ namespace FF14TreasureHunterACT
                     ["special_monsters"] = specials,
                     ["items"] = items,
                     ["door"] = door,
-                    ["plate"] = plate == null ? JValue.CreateNull() : (JToken)plate
+                    ["plate"] = plate == null ? JValue.CreateNull() : (JToken)plate,
+                    ["transform"] = l.Transformed
                 });
             }
 
@@ -1417,3 +1539,4 @@ namespace FF14TreasureHunterACT
         }
     }
 }
+

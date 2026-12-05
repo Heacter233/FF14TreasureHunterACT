@@ -130,6 +130,8 @@ namespace FF14TreasureHunterACT
                     ["nickname"] = "",
                     ["notify_start_end"] = false,
                     ["debug_log"] = false,
+                    // 盘子「召唤式变动」（层级变化）关键词：命中就给它所在层打标签
+                    ["transform_keyword"] = "发动了召唤式变动",
                     // 用户是否已明确同意贡献数据（首次启动默认 false，必须手动同意）
                     ["consent_given"] = false,
                     // 是否已经弹过授权窗口（决定复选框要不要闪烁提示）

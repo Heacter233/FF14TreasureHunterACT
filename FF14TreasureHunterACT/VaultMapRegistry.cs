@@ -159,8 +159,9 @@ namespace FF14TreasureHunterACT
     { ""map_id"": ""G15"", ""label"": ""厄尔庇斯育体宝殿"",
       ""zones"": [ { ""zone"": ""厄尔庇斯育体宝殿"", ""mode"": ""plate"", ""door_count"": 0,
         ""rule_id"": ""sys_panzi_ty"", ""rule_name"": ""盘子通用"", ""prep_type"": ""0039,0839"", ""prep_keywords"": ""启动了召唤魔法阵"", ""judge_type"": ""0197"", ""fail_codes"": ""1a79,1a73,1a76"", ""success_codes"": ""1a74,1a75,1996,1997,1a77,1a78"" } ] },
-    { ""map_id"": ""G17"", ""label"": ""加加财富天坑"", ""paused"": true,
-      ""pause_note"": ""玩法已改版，维护中暂停收录"",
+    { ""map_id"": ""G17"", ""label"": ""加加财富天坑"",
+      // 门坐标（同房间按 X 排序判左右）：第1区 ±24.6 / 第2区 -24.6,+24.1 /
+      // 第3区 135.4,184.6 / 第4区 -221.6,-172.4 —— 固定 ±15 阈值对 3、4 区无效
       ""zones"": [ { ""zone"": ""加加财富天坑"", ""mode"": ""door"", ""door_count"": 2, ""layer_count"": 5,
         ""rule_id"": ""sys_kaimen_ty"", ""rule_name"": ""运河开门通用"", ""prep_type"": ""0039,0839"", ""prep_keywords"": ""获得了宝物库的钥匙"", ""judge_type"": ""019D"", ""fail_codes"": ""10|20"", ""success_codes"": """" } ] },
     { ""map_id"": ""G18"", ""label"": ""巡梦金库"",
@@ -382,3 +383,4 @@ namespace FF14TreasureHunterACT
         }
     }
 }
+
