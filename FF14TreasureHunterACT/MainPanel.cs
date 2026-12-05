@@ -21,6 +21,7 @@ namespace FF14TreasureHunterACT
         private CheckBox _chkDebugLog;
         private CheckBox _chkSingleMode;
         private CheckBox _chkAutoDetectParty;
+        private CheckBox _chkAutoUpdate;          // 自动更新（插件 / 网页 / 数据）
         private CheckBox _chkContribute;          // 贡献挖宝数据并上传
         private CheckBox _chkSuggest;             // 使用大数据提供建议（功能待实现）
         private Timer _consentBlinkTimer;         // 未决定时让复选框闪烁提示
@@ -201,6 +202,31 @@ namespace FF14TreasureHunterACT
                     : "[模式] 已关闭自动检测：可手动选择");
                 try { RefreshStats(); } catch { }
             };
+
+            // ---------- 自动更新（默认开）----------
+            _chkAutoUpdate = new CheckBox
+            {
+                Text = "自动更新",
+                Dock = DockStyle.Left,
+                Width = 96,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(6, 0, 0, 0),
+                Checked = ConfigManager.GetBool("update.auto", true)
+            };
+            _chkAutoUpdate.CheckedChanged += (s, e) =>
+            {
+                ConfigManager.Set("update.auto", _chkAutoUpdate.Checked);
+                AppendLog(_chkAutoUpdate.Checked
+                    ? "[更新] 已开启自动更新：插件 / 网页 / 数据有新版本时自动应用（插件本体仍需重载生效）"
+                    : "[更新] 已关闭自动更新：只能手动点「检查 / 更新」按钮");
+                if (_chkAutoUpdate.Checked)
+                {
+                    // 刚打开就先查一遍，不用等下一次定时检查
+                    try { _pluginUpdater?.CheckRemoteAsync(); } catch { }
+                    try { _htmlUpdater?.CheckRemoteAsync(); } catch { }
+                    try { _dataUpdater?.CheckRemoteAsync(); } catch { }
+                }
+            };
             // 初始状态应用
             // ---------- 贡献挖宝数据并上传 ----------
             bool consentGiven = ConfigManager.GetBool("vault.consent_given", false);
@@ -269,6 +295,7 @@ namespace FF14TreasureHunterACT
             topPanel.Controls.Add(_chkShowPlayer);
             topPanel.Controls.Add(_chkSingleMode);
             topPanel.Controls.Add(_chkAutoDetectParty);   // ★ 新增
+            topPanel.Controls.Add(_chkAutoUpdate);        // 自动更新（默认开）
             // 贡献 / 建议 两个开关已移到右侧按钮区（「手机查看」右边），见 btnPanel
             topPanel.Controls.Add(_lblParty);
             topPanel.Controls.Add(_lblMap);

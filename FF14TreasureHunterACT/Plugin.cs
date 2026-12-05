@@ -32,6 +32,7 @@ namespace FF14TreasureHunterACT
         private HtmlUpdateManager _htmlUpdater;
         private DataUpdateManager _dataUpdater;
         private PluginUpdateManager _pluginUpdater;
+        private System.Threading.Timer _autoUpdateTimer;
 
         static Plugin()
         {
@@ -518,6 +519,7 @@ namespace FF14TreasureHunterACT
                 _htmlUpdater.OnStateChanged += () =>
                 {
                     try { _mainPanel?.RefreshHtmlVersion(); } catch { }
+                    TryAutoUpdateHtml();
                 };
                 _mainPanel.SetHtmlUpdateManager(_htmlUpdater);
 
@@ -533,6 +535,7 @@ namespace FF14TreasureHunterACT
                 _dataUpdater.OnStateChanged += () =>
                 {
                     try { _mainPanel?.RefreshDataVersion(); } catch { }
+                    TryAutoUpdateData();
                 };
                 _mainPanel.SetDataUpdateManager(_dataUpdater);
 
@@ -561,6 +564,7 @@ namespace FF14TreasureHunterACT
                 _pluginUpdater.OnStateChanged += () =>
                 {
                     try { _mainPanel?.RefreshPluginVersion(); } catch { }
+                    TryAutoUpdatePlugin();
                 };
                 // 更新失败必须弹窗：只写日志用户根本注意不到
                 _pluginUpdater.OnFailed += msg =>
@@ -590,6 +594,23 @@ namespace FF14TreasureHunterACT
                 {
                     try { _pluginUpdater.CheckRemoteAsync(); } catch { }
                 });
+
+                // ---------- 自动更新定时器（默认 4 小时查一次）----------
+                try
+                {
+                    int hours = ConfigManager.GetInt("update.interval_hours", 4);
+                    if (hours < 1) hours = 1;
+                    _autoUpdateTimer = new System.Threading.Timer(__ =>
+                    {
+                        if (!AutoUpdateEnabled()) return;
+                        CheckUpdatesNow();
+                    }, null, TimeSpan.FromHours(hours), TimeSpan.FromHours(hours));
+
+                    _mainPanel?.AppendLog(AutoUpdateEnabled()
+                        ? "[更新] 自动更新已开启（每 " + hours + " 小时检查一次；插件本体更新后需重载生效）"
+                        : "[更新] 自动更新已关闭（只能手动检查）");
+                }
+                catch { }
 
                 // ---------- 悬浮窗服务器 ----------
                 bool overlayEnabled = ConfigManager.GetBool("ui.overlay_enabled", true);
@@ -692,6 +713,7 @@ namespace FF14TreasureHunterACT
             _vaultCollector = null;
             _vaultUploader = null;
 
+            try { if (_autoUpdateTimer != null) { _autoUpdateTimer.Dispose(); _autoUpdateTimer = null; } } catch { }
             try { if (_tickTimer != null) { _tickTimer.Stop(); _tickTimer.Dispose(); _tickTimer = null; } } catch { }
 
             try { _mainPanel?.StopTimers(); } catch { }
@@ -705,9 +727,64 @@ namespace FF14TreasureHunterACT
             _statusLabel.Text = "挖宝会计插件已停止";
         }
 
-        /// <summary>选门建议：主开关 + 选门子开关</summary>
-        private static bool SuggestDoors()
+        // ============================================================
+        // 自动更新（默认开）
+        // ============================================================
+
+        /// <summary>自动更新开关：插件 / 网页 / 数据有新版本时自动应用，默认开</summary>
+        private static bool AutoUpdateEnabled()
         {
+            try { return ConfigManager.GetBool("update.auto", true); }
+            catch { return true; }
+        }
+
+        private void TryAutoUpdateHtml()
+        {
+            try
+            {
+                if (!AutoUpdateEnabled() || _htmlUpdater == null) return;
+                if (!_htmlUpdater.UpdateAvailable || _htmlUpdater.IsUpdating) return;
+                _mainPanel?.AppendLog("[更新] 检测到网页新版本，自动下载…");
+                _htmlUpdater.DownloadAllAsync();
+            }
+            catch { }
+        }
+
+        private void TryAutoUpdateData()
+        {
+            try
+            {
+                if (!AutoUpdateEnabled() || _dataUpdater == null) return;
+                if (!_dataUpdater.UpdateAvailable || _dataUpdater.IsUpdating) return;
+                _mainPanel?.AppendLog("[更新] 检测到地图/规则有更新，自动合并…");
+                _dataUpdater.MergeAsync(_mapConfig, _predictionManager);
+            }
+            catch { }
+        }
+
+        private void TryAutoUpdatePlugin()
+        {
+            try
+            {
+                if (!AutoUpdateEnabled() || _pluginUpdater == null) return;
+                if (!_pluginUpdater.UpdateAvailable || _pluginUpdater.IsUpdating
+                    || _pluginUpdater.UpdateCompleted) return;
+                _mainPanel?.AppendLog("[更新] 检测到插件新版本，自动下载并覆盖 DLL…");
+                _pluginUpdater.DownloadAndReplaceAsync();
+            }
+            catch { }
+        }
+
+        /// <summary>三个渠道一起查一遍（定时器用）</summary>
+        private void CheckUpdatesNow()
+        {
+            try { _htmlUpdater?.CheckRemoteAsync(); } catch { }
+            try { _dataUpdater?.CheckRemoteAsync(); } catch { }
+            try { _pluginUpdater?.CheckRemoteAsync(); } catch { }
+        }
+
+        /// <summary>选门建议：主开关 + 选门子开关</summary>
+        private static bool SuggestDoors()        {
             return ConfigManager.GetBool("vault.suggest_enabled", false)
                 && ConfigManager.GetBool("vault.suggest_door_enabled", true);
         }
@@ -746,3 +823,4 @@ namespace FF14TreasureHunterACT
         }
     }
 }
+

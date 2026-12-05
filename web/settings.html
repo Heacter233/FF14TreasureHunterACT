@@ -2402,7 +2402,8 @@
 
       <div class="group">
         <h2>版本更新</h2>
-        ${fieldCheckbox('ui.auto_check_update', '启动时自动检查更新', '')}
+        ${fieldCheckboxWithDefault('update.auto', '自动更新（有新版本自动应用）', true,
+            '插件 / 网页 / 数据三样；插件本体更新后需要重载插件或重启 ACT 才生效')}
       </div>
     `;
   }

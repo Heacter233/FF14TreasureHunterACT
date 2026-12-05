@@ -90,6 +90,15 @@ namespace FF14TreasureHunterACT
                     ["prediction_enabled"] = true
                 },
 
+                // ===== 自动更新（默认开）=====
+                // 插件 DLL / 网页 / 数据发现有新版本时自动应用，不再需要手动点按钮。
+                // 插件本体更新后仍需重载插件（或重启 ACT）才会生效。
+                ["update"] = new JObject
+                {
+                    ["auto"] = true,
+                    ["interval_hours"] = 4
+                },
+
                 ["auto_segment"] = new JObject
                 {
                     ["enabled"] = false,
