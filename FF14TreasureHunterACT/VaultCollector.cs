@@ -408,6 +408,8 @@ namespace FF14TreasureHunterACT
             // 不能整体清空：进图时门口实体往往在 ChangeMap 之前就已经 261 Add 过了，
             // 清掉会让第 1 层的选门方向永远是未知（G17 实测只有 6% 的层有方向）。
             PruneCoordsLocked();
+            // 但上一趟残留的门要清掉：同一房间坐标一样，残留会让门位重复计数
+            PruneStaleDoorsLocked(120);
 
             // 盘子玩法：刚进图没有怪、第一次启动魔法阵/潜网巡梦是必成功的「入口层（第0层）」，
             // 这一层不计入统计、不上传、不推建议；真正第 1 层从入口过渡之后开始。
@@ -944,27 +946,55 @@ namespace FF14TreasureHunterACT
             public string Name = "";
         }
 
+        /// <summary>开始新一趟时清掉上一趟残留的门坐标（门只在同一趟内复用）</summary>
+        private void PruneStaleDoorsLocked(int maxAgeSeconds)
+        {
+            if (_doors.Count == 0) return;
+            DateTime cutoff = DateTime.UtcNow.AddSeconds(-maxAgeSeconds);
+            var stale = new List<string>();
+            foreach (var kv in _doors)
+            {
+                if (kv.Value.At < cutoff) stale.Add(kv.Key);
+            }
+            foreach (var key in stale) _doors.Remove(key);
+        }
+
         /// <summary>按同房间的门对判定方向：X 最小=左，最大=右，中间=中</summary>
         private string ResolveByDoorPairLocked(string entityId, DoorMark self)
         {
-            var siblings = new List<KeyValuePair<string, DoorMark>>();
+            // 同一房间的「不同 X 位置」——同一扇门在不同趟会被重新生成，
+            // 坐标几乎一样；必须先去重，否则上一趟残留的门会把排序挤成 4 条，
+            // 中间那条就被判成「中门」（G8 两门图出现中门就是这个原因）。
+            var xs = new List<double>();
             foreach (var kv in _doors)
             {
                 var d = kv.Value;
                 if (Math.Abs(d.Y - self.Y) > 5 || Math.Abs(d.Z - self.Z) > 5) continue;
                 if (Math.Abs(d.X - self.X) > 80) continue;
-                siblings.Add(kv);
+
+                bool dup = false;
+                foreach (var x in xs)
+                {
+                    if (Math.Abs(x - d.X) <= 1.5) { dup = true; break; }
+                }
+                if (!dup) xs.Add(d.X);
             }
-            if (siblings.Count < 2) return null;
+            if (xs.Count < 2) return null;
 
-            siblings.Sort((a, b) => a.Value.X.CompareTo(b.Value.X));
-            int idx = siblings.FindIndex(kv => string.Equals(kv.Key, entityId, StringComparison.OrdinalIgnoreCase));
-            if (idx < 0) return null;
+            xs.Sort();
+            int idx = -1;
+            double best = double.MaxValue;
+            for (int i = 0; i < xs.Count; i++)
+            {
+                double dist = Math.Abs(xs[i] - self.X);
+                if (dist < best) { best = dist; idx = i; }
+            }
+            if (idx < 0 || best > 2.0) return null;
 
-            string dir = idx == 0 ? "左" : (idx == siblings.Count - 1 ? "右" : "中");
+            string dir = idx == 0 ? "左" : (idx == xs.Count - 1 ? "右" : "中");
             _log?.Invoke("[采集] 门坐标 X=" + self.X.ToString("0.#", CultureInfo.InvariantCulture)
-                         + "（同房间 " + siblings.Count + " 扇门："
-                         + string.Join(" / ", siblings.ConvertAll(k => k.Value.X.ToString("0.#", CultureInfo.InvariantCulture)).ToArray())
+                         + "（同房间 " + xs.Count + " 个门位："
+                         + string.Join(" / ", xs.ConvertAll(x => x.ToString("0.#", CultureInfo.InvariantCulture)).ToArray())
                          + "）→ " + dir);
             return dir;
         }
