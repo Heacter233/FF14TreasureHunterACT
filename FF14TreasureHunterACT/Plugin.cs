@@ -796,9 +796,38 @@ namespace FF14TreasureHunterACT
                 && ConfigManager.GetBool("vault.suggest_plate_enabled", false);
         }
 
+        // ACT 有时会把同一条日志连发好几份（实测同一条系统消息出现 5~6 次），
+        // 不去重会出现“预测报两遍 / 分段建两条 / 消息重复”。
+        private string _lastLineKey = "";
+        private long _lastLineTicks;
+        private readonly object _lineDedupLock = new object();
+
+        private bool IsDuplicateLine(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return false;
+            // 只比对内容：把开头的 [HH:MM:SS.mmm] 去掉
+            string key = line;
+            int idx = line.IndexOf("] ", StringComparison.Ordinal);
+            if (line.Length > 0 && line[0] == '[' && idx > 0) key = line.Substring(idx + 2);
+
+            long now = DateTime.UtcNow.Ticks;
+            lock (_lineDedupLock)
+            {
+                if (key == _lastLineKey && (now - _lastLineTicks) < TimeSpan.TicksPerSecond * 2)
+                {
+                    return true;   // 2 秒内完全相同的行 → 视为重复
+                }
+                _lastLineKey = key;
+                _lastLineTicks = now;
+            }
+            return false;
+        }
+
         private void OnLogLineRead(bool isImport, LogLineEventArgs logInfo)
         {
             if (isImport) return;
+
+            if (IsDuplicateLine(logInfo.logLine)) return;
 
             RawLogWriter.Write(logInfo.logLine);
 

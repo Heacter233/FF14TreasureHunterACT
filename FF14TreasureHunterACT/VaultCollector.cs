@@ -64,6 +64,8 @@ namespace FF14TreasureHunterACT
         private const int DoorWaitTimeoutMs = 60000;
         // 开门结果（08B9「打开了通往…」）等待时长：开门动画有时很长，15 秒会误记「未知」
         private const int DoorResultTimeoutMs = 30000;
+        // 一扇门失败后，等另一扇门结果的时间（组队时两扇门各由一个人开）
+        private const int DoorFailConfirmMs = 35000;
         private const int ItemDedupeMs = 2500;
         // 盘子提前判断：开宝箱后等物品报完再推（合并窗口）
         private const int PlatePreCheckDelayMs = 800;
@@ -110,6 +112,10 @@ namespace FF14TreasureHunterACT
         private string _lastDeepHintText = "";
         /// <summary>「维护中，暂停收录」提示的节流时间（避免每次换图都刷日志）</summary>
         private DateTime _pausedNoticeAt = DateTime.MinValue;
+
+        // 本层是否已经有一扇门失败（组队时两扇门可能各由一个人开，失败≠整层结束）
+        private bool _doorFailSeen;
+        private string _doorFailDir;
 
         // 选门阶段
         private bool _doorWaiting;
@@ -457,6 +463,20 @@ namespace FF14TreasureHunterACT
                 _log?.Invoke("[采集] 第" + _currentLayer + "层盘子失败（观察期内结束，确认失败）");
             }
 
+            // 选门失败的确认窗口内结束（离开 / 下底）：这一层就是真失败，先落结果
+            if (_doorFailSeen)
+            {
+                _doorFailSeen = false;
+                if (_layer != null)
+                {
+                    _layer.DoorChosen = _doorFailDir;
+                    _layer.DoorResult = "fail";
+                    _layer.DoorGuaranteed = false;
+                    _layer.DoorTime = _lastKeyTime;
+                }
+                _log?.Invoke("[采集] 第" + _currentLayer + "层选门失败（确认窗口内结束，按失败记录）");
+            }
+
             // 入口层（盘子第0层）不入库：没有怪、必成功，统计上没有意义
             if (_layer != null && _layer.LayerNum >= 1)
             {
@@ -661,10 +681,20 @@ namespace FF14TreasureHunterACT
                 // ---- 开门结果（08B9）----
                 if (typeCode.Equals("08B9", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (_doorPending && content.IndexOf("打开了通往", StringComparison.Ordinal) >= 0)
+                    if (content.IndexOf("打开了通往", StringComparison.Ordinal) >= 0)
                     {
-                        CancelResultTimerLocked();
-                        FinalizeLayerLocked(_pendingDirection, "success", false);
+                        if (_doorPending)
+                        {
+                            CancelResultTimerLocked();
+                            FinalizeLayerLocked(_pendingDirection, "success", false);
+                        }
+                        else if (_doorFailSeen)
+                        {
+                            // 先失败了一扇，另一扇开了：整层还是成功（方向未知就留空）
+                            CancelResultTimerLocked();
+                            _doorFailSeen = false;
+                            FinalizeLayerLocked(null, "success", false);
+                        }
                     }
                     return;
                 }
@@ -1060,23 +1090,68 @@ namespace FF14TreasureHunterACT
             lock (_lock)
             {
                 if (_task == null) return;
-                if (!_doorWaiting && !_doorPending) return;
-                if (_doorPending) return;   // 本次已记录
-
-                CancelTimersLocked();
-                _doorWaiting = false;
+                if (!_doorWaiting && !_doorPending && !_doorFailSeen) return;
+                if (_doorPending) return;   // 已记录，等开门结果（08B9）
 
                 string dir = ResolveDirectionLocked(entityId);
 
-                // 参数 10:20 = 直接失败
-                bool failed = parts.Length >= 5 && parts[3] == "10" && parts[4] == "20";
-                if (failed)
+                string code = parts.Length >= 5 ? (parts[3] + ":" + parts[4]) : "";
+
+                // 成功码：100:200 / 40:80（G8、G17 实测都是这两个），以及规则里配置的码
+                bool isSuccess = (code == "100:200" || code == "40:80" || code == "100:200:0:0");
+                if (!isSuccess && _zone != null && !string.IsNullOrEmpty(_zone.SuccessCodes))
                 {
-                    _log?.Invoke("[采集] 第" + _currentLayer + "层选门失败（10/20）");
-                    FinalizeLayerLocked(dir, "fail", false);
+                    foreach (var token in _zone.SuccessCodes.Split(','))
+                    {
+                        string tk = token.Trim();
+                        if (tk.Length > 0 && tk.Equals(code, StringComparison.OrdinalIgnoreCase))
+                        {
+                            isSuccess = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (isSuccess)
+                {
+                    CancelTimersLocked();
+                    _doorWaiting = false;
+                    _doorFailSeen = false;
+                    _log?.Invoke("[采集] 第" + _currentLayer + "层开门成功（判定码 " + code + "）");
+                    FinalizeLayerLocked(dir, "success", false);
                     return;
                 }
 
+                // 10:20 = 这一扇门失败。组队时另一扇门可能由队友在开，
+                // 所以不能立刻判整层失败，先等另一扇门的结果 / 开门消息。
+                if (parts.Length >= 5 && parts[3] == "10" && parts[4] == "20")
+                {
+                    if (_doorFailSeen)
+                    {
+                        CancelTimersLocked();
+                        _doorWaiting = false;
+                        _doorFailSeen = false;
+                        _log?.Invoke("[采集] 第" + _currentLayer + "层两扇门都失败（10/20）");
+                        FinalizeLayerLocked(_doorFailDir ?? dir, "fail", false);
+                        return;
+                    }
+
+                    _doorFailSeen = true;
+                    _doorFailDir = dir;
+                    _doorWaiting = false;
+                    CancelTimersLocked();
+                    _resultTimer = new Timer(OnResultTimeout, null, DoorFailConfirmMs, Timeout.Infinite);
+                    _log?.Invoke("[采集] 第" + _currentLayer + "层一扇门失败（10/20"
+                                 + (dir == null ? "" : " · " + dir + "门")
+                                 + "），等待另一扇门 / 开门确认（" + (DoorFailConfirmMs / 1000) + " 秒）");
+                    return;
+                }
+
+                // 其它码（4:8 / 4:4 / 1:2 …）不是开门结果：已有一扇失败时继续等
+                if (_doorFailSeen) return;
+
+                CancelTimersLocked();
+                _doorWaiting = false;
                 _doorPending = true;
                 _pendingDirection = dir;
                 _resultTimer = new Timer(OnResultTimeout, null, DoorResultTimeoutMs, Timeout.Infinite);
@@ -1346,7 +1421,18 @@ namespace FF14TreasureHunterACT
         {
             lock (_lock)
             {
-                if (!_doorPending || _task == null) return;
+                if (_task == null) return;
+
+                // 一扇门失败后的确认窗口到期：另一扇门也没开 → 整层失败
+                if (_doorFailSeen && !_doorPending)
+                {
+                    _doorFailSeen = false;
+                    _log?.Invoke("[采集] 第" + _currentLayer + "层确认失败（另一扇门没有打开）");
+                    FinalizeLayerLocked(_doorFailDir, "fail", false);
+                    return;
+                }
+
+                if (!_doorPending) return;
                 _log?.Invoke("[采集] 第" + _currentLayer + "层开门结果超时，记为未知");
                 FinalizeLayerLocked(_pendingDirection, "unknown", false);
             }
@@ -1471,6 +1557,8 @@ namespace FF14TreasureHunterACT
             _doorPending = false;
             _pendingDirection = null;
             _glowDirection = null;
+            _doorFailSeen = false;
+            _doorFailDir = null;
         }
 
         /// <summary>插件卸载时调用</summary>
@@ -1569,4 +1657,5 @@ namespace FF14TreasureHunterACT
         }
     }
 }
+
 
