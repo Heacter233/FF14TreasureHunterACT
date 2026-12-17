@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace FF14TreasureHunterACT
 {
@@ -46,6 +47,12 @@ namespace FF14TreasureHunterACT
         private readonly List<PendingPrediction> _pendingPredictions = new List<PendingPrediction>();
         private readonly List<PendingRuleInstance> _pendingInstances = new List<PendingRuleInstance>();
         private readonly object _lock = new object();
+
+        // 失败码延迟确认：组队时两扇门各由一个人开，失败码(10:20)先到、成功码(40:80)同秒随后，
+        // 直接执行会把「成功的一层」播成失败。压 1.5 秒（由 CheckPendingTimeouts 收口），
+        // 期间出现任何成功判定就取消失败。复用现有 1 秒 tick，不新起线程，避免跨线程回调。
+        private const double FailDeferSeconds = 1.5;
+        private readonly Dictionary<string, double> _deferredFails = new Dictionary<string, double>();
 
         private double _lastTimeoutCheck = 0;
 
@@ -380,7 +387,14 @@ namespace FF14TreasureHunterACT
 
                     if (failed)
                     {
-                        ExecutePredictionAction(rule, "fail");
+                        // 先别下结论：压 1.5 秒，看后面有没有成功码（同秒的另一扇门）
+                        lock (_lock)
+                        {
+                            if (!_deferredFails.ContainsKey(pending.RuleId))
+                                _deferredFails[pending.RuleId] = NowSeconds() + FailDeferSeconds;
+                        }
+                        // 注意：这里不 RemovePending —— 等延迟到期或成功码来取消
+                        continue;
                     }
                     else if (successCodes.Count > 0)
                     {
@@ -390,6 +404,7 @@ namespace FF14TreasureHunterACT
 
                         if (matched)
                         {
+                            lock (_lock) { _deferredFails.Remove(rule.RuleId); }   // 后面有成功码 → 取消失败
                             ExecutePredictionAction(rule, "success");
                         }
                         else
@@ -403,6 +418,7 @@ namespace FF14TreasureHunterACT
                     else
                     {
                         // 成功特征码为空 = "通配"：只要失败没匹配就算成功（Python 语义）
+                        lock (_lock) { _deferredFails.Remove(rule.RuleId); }
                         _logCallback?.Invoke($"[预测] {rule.Name}: 未命中失败码，按成功处理");
                         ExecutePredictionAction(rule, "success");
                     }
@@ -466,6 +482,22 @@ namespace FF14TreasureHunterACT
 
             lock (_lock)
             {
+                // 失败延迟确认到期：这段时间里没有成功码 → 真失败，补发
+                if (_deferredFails.Count > 0)
+                {
+                    var due = new List<string>();
+                    foreach (var kv in _deferredFails)
+                        if (now >= kv.Value) due.Add(kv.Key);
+                    foreach (var rid in due)
+                    {
+                        _deferredFails.Remove(rid);
+                        var dr = _predictionManager?.GetRuleById(rid);
+                        if (dr == null) continue;
+                        _pendingPredictions.RemoveAll(p => p.RuleId == rid);
+                        ExecutePredictionAction(dr, "fail");
+                    }
+                }
+
                 // 预测超时
                 var expiredPred = new List<PendingPrediction>();
                 foreach (var p in _pendingPredictions)
@@ -743,3 +775,4 @@ namespace FF14TreasureHunterACT
         }
     }
 }
+
