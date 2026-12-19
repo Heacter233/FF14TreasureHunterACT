@@ -295,6 +295,23 @@ namespace FF14TreasureHunterACT
                     };
                     t.Start();
                 };
+
+                // 延期失败确认在后台定时器到期后，切回 UI 线程执行播报
+                _processor.PostToUi = cb =>
+                {
+                    try
+                    {
+                        if (_mainPanel != null && _mainPanel.IsHandleCreated)
+                            _mainPanel.BeginInvoke(cb);
+                        else
+                            cb();
+                    }
+                    catch
+                    {
+                        try { cb(); } catch { }
+                    }
+                };
+
                 _mainPanel.SetMapConfig(_mapConfig);
                 _mainPanel.Bind(_db, _processor, _state, _segmentManager, _postnamazu, _costCalc, _financialMgr,_predictionManager);
                 // 推荐数据状态（打开建议开关时给用户一个明确的「有没有数据」反馈）

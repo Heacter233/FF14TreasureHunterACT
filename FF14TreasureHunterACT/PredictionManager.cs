@@ -35,6 +35,13 @@ namespace FF14TreasureHunterACT
         /// 所以有值的规则不会因为随便一条 273 就报成功（旧版通配成功会误报）。
         /// </summary>
         [JsonProperty("success_chat_keywords")] public string SuccessChatKeywords { get; set; } = "";
+        /// <summary>
+        /// 命中失败码后等待确认的毫秒数：
+        ///   0  = 立即判失败；
+        ///   -1 = 自动（019D 门口规则的 10:20 延后 500ms，其余立即）；
+        ///   &gt;0 = 指定毫秒数。
+        /// </summary>
+        [JsonProperty("fail_confirm_ms")] public int FailConfirmMs { get; set; } = -1;
     }
 
     /// <summary>

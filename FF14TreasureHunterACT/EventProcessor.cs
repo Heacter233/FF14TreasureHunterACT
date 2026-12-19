@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace FF14TreasureHunterACT
 {
@@ -48,16 +49,38 @@ namespace FF14TreasureHunterACT
         private readonly List<PendingRuleInstance> _pendingInstances = new List<PendingRuleInstance>();
         private readonly object _lock = new object();
 
-        // 失败码延迟确认：组队时两扇门各由一个人开，失败码(10:20)先到、成功码(40:80)同秒随后，
-        // 直接执行会把「成功的一层」播成失败。压 1.5 秒（由 CheckPendingTimeouts 收口），
-        // 期间出现任何成功判定就取消失败。复用现有 1 秒 tick，不新起线程，避免跨线程回调。
-        private const double FailDeferSeconds = 1.5;
-        private readonly Dictionary<string, double> _deferredFails = new Dictionary<string, double>();
+        // 失败码延迟确认（仅按需延迟的规则，例如门口 019D 的 10:20）：
+        // 组队时两扇门各由一个人开，失败码先到、成功码同毫秒随后。
+        // 不再依赖 1 秒 tick 轮询：每个失败码单独挂一个一次性定时器（Task.Delay），
+        // 成功后取消；到期后切回 UI 线程播报失败。
+        private const int DefaultDoorFailConfirmMs = 500;
+        private const int MaxFailConfirmMs = 5000;
+
+        private sealed class DeferredFail
+        {
+            public string RuleId;
+            public long Token;
+        }
+
+        private readonly Dictionary<string, DeferredFail> _deferredFails = new Dictionary<string, DeferredFail>();
+        private long _deferSeq;
+
+        // 预测消息发送队列：单线程顺序发送，避免在 UI/日志线程上同步等 4 秒 HTTP 超时。
+        private sealed class OutboundPrediction
+        {
+            public PredictionRule Rule;
+            public string Text;
+        }
+        private readonly object _sendQueueLock = new object();
+        private readonly Queue<OutboundPrediction> _sendQueue = new Queue<OutboundPrediction>();
+        private bool _sendWorkerStarted;
 
         private double _lastTimeoutCheck = 0;
 
         /// <summary>延迟动作调度器：参数 (延迟毫秒, 回调)。由 Plugin 注入。</summary>
         public Action<int, Action> Scheduler { get; set; }
+        /// <summary>把回调切回 UI 线程（由 Plugin 注入；测试环境为空时直接执行）。</summary>
+        public Action<Action> PostToUi { get; set; }
         /// <summary>预测结果回调：(type, text)。type: "success" / "fail"</summary>
         public Action<string, string> OnPredictionResult { get; set; }
 
@@ -387,16 +410,26 @@ namespace FF14TreasureHunterACT
 
                     if (failed)
                     {
-                        // 先别下结论：压 1.5 秒，看后面有没有成功码（同秒的另一扇门）
-                        lock (_lock)
+                        int confirmMs = ResolveFailConfirmMs(rule);
+                        if (confirmMs <= 0)
                         {
-                            if (!_deferredFails.ContainsKey(pending.RuleId))
-                                _deferredFails[pending.RuleId] = NowSeconds() + FailDeferSeconds;
+                            bool taken;
+                            lock (_lock) { taken = TakePendingLocked(rule.RuleId); }
+                            if (taken) ExecutePredictionAction(rule, "fail");
                         }
-                        // 注意：这里不 RemovePending —— 等延迟到期或成功码来取消
+                        else
+                        {
+                            ScheduleDeferredFail(rule, confirmMs);
+                        }
                         continue;
                     }
-                    else if (successCodes.Count > 0)
+
+                    // 成功 / 未知 / 忽略：先结束等待并取消挂起的失败，再播报
+                    bool taken2;
+                    lock (_lock) { taken2 = TakePendingLocked(rule.RuleId); }
+                    if (!taken2) continue;
+
+                    if (successCodes.Count > 0)
                     {
                         bool matched = false;
                         foreach (var sc in successCodes)
@@ -404,26 +437,22 @@ namespace FF14TreasureHunterACT
 
                         if (matched)
                         {
-                            lock (_lock) { _deferredFails.Remove(rule.RuleId); }   // 后面有成功码 → 取消失败
                             ExecutePredictionAction(rule, "success");
                         }
                         else
                         {
                             // 成功特征码有值但都没匹配 → 按 unknown_action 处理
                             if (rule.UnknownAction == "send_unknown")
-                                SendPredictionMessage(rule, "/e 未知");
+                                QueuePredictionMessage(rule, "/e 未知");
                             // ignore → 什么都不做
                         }
                     }
                     else
                     {
                         // 成功特征码为空 = "通配"：只要失败没匹配就算成功（Python 语义）
-                        lock (_lock) { _deferredFails.Remove(rule.RuleId); }
                         _logCallback?.Invoke($"[预测] {rule.Name}: 未命中失败码，按成功处理");
                         ExecutePredictionAction(rule, "success");
                     }
-
-                    RemovePending(pending.RuleId);
                 }
             }
         }
@@ -434,11 +463,11 @@ namespace FF14TreasureHunterACT
 
             if (result == "fail")
             {
-                if (rule.FailSend) SendPredictionMessage(rule, rule.FailText);
+                if (rule.FailSend) QueuePredictionMessage(rule, rule.FailText);
             }
             else if (result == "success")
             {
-                if (rule.SuccessSend) SendPredictionMessage(rule, rule.SuccessText);
+                if (rule.SuccessSend) QueuePredictionMessage(rule, rule.SuccessText);
             }
 
             // 推送到悬浮窗
@@ -451,6 +480,120 @@ namespace FF14TreasureHunterACT
 
             NotificationService.Send("预测结果",
                 result == "fail" ? rule.FailText : rule.SuccessText, "prediction");
+        }
+
+        /// <summary>
+        /// 决定一条规则命中失败码后要等多久确认（毫秒）。
+        /// 自动模式（fail_confirm_ms &lt; 0）：只有 019D 门口规则（失败码 10:20）等 500ms，
+        /// 盘子通用 / G18 等有明确成功码的规则立即判失败。
+        /// </summary>
+        private static int ResolveFailConfirmMs(PredictionRule rule)
+        {
+            int ms = rule.FailConfirmMs;
+            if (ms < 0)
+            {
+                bool door = string.Equals(rule.JudgeType, "019D", StringComparison.OrdinalIgnoreCase)
+                            && FailCodeIsDoor(rule.FailCodes);
+                ms = door ? DefaultDoorFailConfirmMs : 0;
+            }
+            if (ms > MaxFailConfirmMs) ms = MaxFailConfirmMs;
+            return ms;
+        }
+
+        private static bool FailCodeIsDoor(string failCodes)
+        {
+            var list = ParseCodePatterns(failCodes);
+            foreach (var p in list)
+            {
+                if (p == "10:20" || p.StartsWith("10:20:", StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>在锁内结束等待并取消挂起的失败确认；返回是否确实有等待中的规则。</summary>
+        private bool TakePendingLocked(string ruleId)
+        {
+            bool existed = _pendingPredictions.RemoveAll(p => p.RuleId == ruleId) > 0;
+            _deferredFails.Remove(ruleId);
+            return existed;
+        }
+
+        /// <summary>挂起一次失败确认（同一规则只挂一个，先到的失败码决定截止时间）。</summary>
+        private void ScheduleDeferredFail(PredictionRule rule, int confirmMs)
+        {
+            long token;
+            lock (_lock)
+            {
+                if (!_pendingPredictions.Exists(p => p.RuleId == rule.RuleId)) return;
+                if (_deferredFails.ContainsKey(rule.RuleId)) return;
+                token = ++_deferSeq;
+                _deferredFails[rule.RuleId] = new DeferredFail { RuleId = rule.RuleId, Token = token };
+            }
+
+            string ruleId = rule.RuleId;
+            Task.Delay(confirmMs).ContinueWith(_ =>
+            {
+                try { ResolveDeferredFail(ruleId, token); } catch { }
+            }, TaskScheduler.Default);
+        }
+
+        /// <summary>一次性定时器到期：这段时间里没有成功判定 → 切回 UI 线程播报失败。</summary>
+        private void ResolveDeferredFail(string ruleId, long token)
+        {
+            PredictionRule rule = null;
+            lock (_lock)
+            {
+                DeferredFail df;
+                if (!_deferredFails.TryGetValue(ruleId, out df) || df.Token != token) return;
+                _deferredFails.Remove(ruleId);
+                _pendingPredictions.RemoveAll(p => p.RuleId == ruleId);
+                rule = _predictionManager?.GetRuleById(ruleId);
+            }
+            if (rule == null) return;
+
+            Action run = () => ExecutePredictionAction(rule, "fail");
+            var post = PostToUi;
+            if (post != null)
+            {
+                try { post(run); return; } catch { }
+            }
+            run();
+        }
+
+        /// <summary>把预测消息放入单线程发送队列，立刻返回（不阻塞 UI/日志线程）。</summary>
+        private void QueuePredictionMessage(PredictionRule rule, string text)
+        {
+            if (rule == null || string.IsNullOrEmpty(text)) return;
+            bool start = false;
+            lock (_sendQueueLock)
+            {
+                _sendQueue.Enqueue(new OutboundPrediction { Rule = rule, Text = text });
+                if (!_sendWorkerStarted)
+                {
+                    _sendWorkerStarted = true;
+                    start = true;
+                }
+            }
+            if (start) Task.Run((Action)DrainSendQueue);
+        }
+
+        private void DrainSendQueue()
+        {
+            while (true)
+            {
+                OutboundPrediction item;
+                lock (_sendQueueLock)
+                {
+                    if (_sendQueue.Count == 0)
+                    {
+                        _sendWorkerStarted = false;
+                        return;
+                    }
+                    item = _sendQueue.Dequeue();
+                }
+                try { SendPredictionMessage(item.Rule, item.Text); } catch { }
+            }
         }
 
         private void SendPredictionMessage(PredictionRule rule, string text)
@@ -470,10 +613,14 @@ namespace FF14TreasureHunterACT
 
         private void RemovePending(string ruleId)
         {
-            lock (_lock) { _pendingPredictions.RemoveAll(p => p.RuleId == ruleId); }
+            lock (_lock)
+            {
+                _pendingPredictions.RemoveAll(p => p.RuleId == ruleId);
+                _deferredFails.Remove(ruleId);
+            }
         }
 
-        /// <summary>由 Plugin 定时调用（建议每 1 秒）。</summary>
+        /// <summary>由 Plugin 定时调用（建议每 1 秒）：只负责预测等待超时，失败确认由各自的一次性定时器完成。</summary>
         public void CheckPendingTimeouts()
         {
             double now = NowSeconds();
@@ -482,22 +629,6 @@ namespace FF14TreasureHunterACT
 
             lock (_lock)
             {
-                // 失败延迟确认到期：这段时间里没有成功码 → 真失败，补发
-                if (_deferredFails.Count > 0)
-                {
-                    var due = new List<string>();
-                    foreach (var kv in _deferredFails)
-                        if (now >= kv.Value) due.Add(kv.Key);
-                    foreach (var rid in due)
-                    {
-                        _deferredFails.Remove(rid);
-                        var dr = _predictionManager?.GetRuleById(rid);
-                        if (dr == null) continue;
-                        _pendingPredictions.RemoveAll(p => p.RuleId == rid);
-                        ExecutePredictionAction(dr, "fail");
-                    }
-                }
-
                 // 预测超时
                 var expiredPred = new List<PendingPrediction>();
                 foreach (var p in _pendingPredictions)
@@ -510,6 +641,7 @@ namespace FF14TreasureHunterACT
                 {
                     var r = _predictionManager?.GetRuleById(p.RuleId);
                     if (r != null) _notifyCallback?.Invoke($"预测规则 '{r.Name}' 等待超时");
+                    _deferredFails.Remove(p.RuleId);   // 超时结束等待，挂起的失败确认也一并作废
                     _pendingPredictions.Remove(p);
                 }
 
