@@ -104,7 +104,9 @@ namespace FF14TreasureHunterACT
                     ["enabled"] = false,
                     ["message_code"] = "00",
                     ["type_code"] = "0038",
-                    ["keyword"] = "挖宝会计分段"
+                    ["keyword"] = "挖宝会计分段",
+                    // 检测到「小队队长将跨服小队更改为了服务器内小队。」时自动分段（默认关）
+                    ["party_formed_enabled"] = false
                 },
 
                 ["auto_send"] = new JObject

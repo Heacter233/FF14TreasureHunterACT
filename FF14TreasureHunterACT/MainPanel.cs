@@ -65,6 +65,7 @@ namespace FF14TreasureHunterACT
                                                    // 发送范围 / 分段通知
         private CheckBox _chkSendSegmentOnly;   // 仅发送当前分段
         private CheckBox _chkSegmentNotify;     // 分段后发送默语
+        private CheckBox _chkPartyAutoSegment;  // 检测到小队组建就自动分段
         private Label _lblHtmlVersion;
         private Button _btnHtmlUpdate;
         private HtmlUpdateManager _htmlUpdater;
@@ -880,11 +881,23 @@ namespace FF14TreasureHunterACT
             _chkSendSegmentOnly.CheckedChanged += (s, e) =>
                 ConfigManager.Set("send.segment_only", _chkSendSegmentOnly.Checked);
 
+            // 检测到小队组建就自动分段
+            _chkPartyAutoSegment = new CheckBox
+            {
+                Text = "检测到小队组建就自动分段",
+                Location = new Point(0, 144),
+                Size = new Size(220, 22),
+                Checked = ConfigManager.GetBool("auto_segment.party_formed_enabled", false)
+            };
+            _chkPartyAutoSegment.CheckedChanged += (s, e) =>
+                ConfigManager.Set("auto_segment.party_formed_enabled", _chkPartyAutoSegment.Checked);
+
             segmentPanel.Controls.Add(btnSegment);
             segmentPanel.Controls.Add(lblSegHint);
             segmentPanel.Controls.Add(_cmbSegment);
             segmentPanel.Controls.Add(_chkSegmentNotify);
             segmentPanel.Controls.Add(_chkSendSegmentOnly);
+            segmentPanel.Controls.Add(_chkPartyAutoSegment);
 
             // ---------- (1,1) 层级 / 其他 ----------
             var layersBox = new Panel { Dock = DockStyle.Fill, Padding = new Padding(4) };
@@ -1248,6 +1261,12 @@ namespace FF14TreasureHunterACT
             sbSeg.AppendLine($"收入：{seg.TotalIncome:F2}");
             sbSeg.AppendLine($"盈亏：{seg.Profit:F2}");
             sbSeg.AppendLine($"已分段：{(_segmentManager != null ? _segmentManager.Snapshots.Count : 0)}");
+            // 选门图临时历史只属于当前分段；选择历史快照时不显示
+            if (_cmbSegment == null || _cmbSegment.SelectedIndex <= 0)
+            {
+                string doorHistory = VaultDoorHistory.FormatLine();
+                if (!string.IsNullOrEmpty(doorHistory)) sbSeg.AppendLine(doorHistory);
+            }
             _txtSegStats.Text = sbSeg.ToString();
 
             // 物品 / 层级 / 其他记录：按"分段数据"所选来源渲染
@@ -1618,6 +1637,7 @@ namespace FF14TreasureHunterACT
             {
                 var now = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
                 _segmentManager.CreateSegment(_db, _processor.CurrentRunLabel, now);
+                VaultDoorHistory.Clear();   // 选门图临时历史：分段即清空
                 RefreshSegmentCombo();
                 _cmbSegment.SelectedIndex = 0;
 
@@ -1724,6 +1744,9 @@ namespace FF14TreasureHunterACT
             md.Customs = new List<(string, double)>();
             foreach (var c in data.Customs)
                 md.Customs.Add((c.RecordName, c.Total));
+
+            // 选门历史（当前分段临时，不写盘/不上传）
+            md.DoorHistory = VaultDoorHistory.FormatLine();
 
             return md;
         }

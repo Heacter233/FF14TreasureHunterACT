@@ -98,6 +98,9 @@ namespace FF14TreasureHunterACT
         /// <summary>本趟开始时刻（UTC，机器时间）：判断「刚进图」用</summary>
         private DateTime _taskStartedUtc = DateTime.MinValue;
         private int _currentLayer;
+        /// <summary>本趟最后到达的区号：1-9 或 X（最终区），只用于临时选门历史</summary>
+        private string _zonePosition;
+        private static readonly Regex ZoneNumRegex = new Regex(@"第([一二三四五六七八九十]+)区", RegexOptions.Compiled);
         private VaultZone _zone;
 
         // ---------- 同名区域消歧（乌兹奈藏宝运河：普通 / 深层 共用区域名） ----------
@@ -408,6 +411,7 @@ namespace FF14TreasureHunterACT
                 StartTime = NowIso()
             };
             _currentLayer = def.Mode == "plate" ? 0 : 1;
+            _zonePosition = def.Mode == "door" ? "1" : null;
             _layer = new VaultLayer { LayerNum = _currentLayer };
             _taskStartedUtc = DateTime.UtcNow;
             _acceptMonsters = true;
@@ -487,9 +491,14 @@ namespace FF14TreasureHunterACT
             _task.EndTime = NowIso();
             _task.EndReason = reason;
 
+            // 选门图：每趟结束记一个最终区号（含 X），只放内存临时历史，分段时清空
+            if (_task.Mode == "door" && !string.IsNullOrEmpty(_zonePosition))
+                VaultDoorHistory.Append(_task.MapId, _zonePosition);
+
             var finished = _task;
             _task = null;
             _currentLayer = 0;
+            _zonePosition = null;
             _zone = null;
             CancelTimersLocked();
             ResetDoorFieldsLocked();
@@ -589,6 +598,9 @@ namespace FF14TreasureHunterACT
                 }
 
                 if (_task == null) return;
+
+                // 选门图区进度（记录本趟最后到达的区号，供本地临时历史使用）
+                UpdateZonePositionLocked(content);
 
                 // ---- 召唤式变动（层级变化）：打标签，供统计「第几层开始变动」 ----
                 if (!_layer.Transformed && IsTransformText(content))
@@ -1063,6 +1075,50 @@ namespace FF14TreasureHunterACT
                     if (kv.Value.At < doorCutoff) staleDoors.Add(kv.Key);
                 }
                 foreach (var key in staleDoors) _doors.Remove(key);
+            }
+        }
+
+        /// <summary>
+        /// 解析「打开了通往第N区 / 最终区…」「距第N区被封锁…」「第N区的封锁解除了…」等区进度消息，
+        /// 记录本趟最后到达的区号（1-9 或 X）。仅在门地图任务内生效。
+        /// </summary>
+        private void UpdateZonePositionLocked(string content)
+        {
+            if (_task == null || _task.Mode != "door" || string.IsNullOrEmpty(content)) return;
+
+            bool isZoneMsg = content.IndexOf("打开了通往", StringComparison.Ordinal) >= 0
+                             || content.IndexOf("封锁", StringComparison.Ordinal) >= 0;
+            if (!isZoneMsg) return;
+
+            if (content.IndexOf("最终区", StringComparison.Ordinal) >= 0
+                || content.IndexOf("最终闸区", StringComparison.Ordinal) >= 0)
+            {
+                _zonePosition = "X";
+                return;
+            }
+
+            var m = ZoneNumRegex.Match(content);
+            if (!m.Success) return;
+
+            int n = ChineseNumeralToInt(m.Groups[1].Value);
+            if (n >= 1 && n <= 9) _zonePosition = n.ToString();
+        }
+
+        private static int ChineseNumeralToInt(string s)
+        {
+            switch (s)
+            {
+                case "一": return 1;
+                case "二": return 2;
+                case "三": return 3;
+                case "四": return 4;
+                case "五": return 5;
+                case "六": return 6;
+                case "七": return 7;
+                case "八": return 8;
+                case "九": return 9;
+                case "十": return 10;
+                default: return 0;
             }
         }
 

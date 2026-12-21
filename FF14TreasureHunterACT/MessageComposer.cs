@@ -1,4 +1,4 @@
-﻿// MessageComposer.cs
+// MessageComposer.cs
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
@@ -21,6 +21,9 @@ namespace FF14TreasureHunterACT
         public List<(string LayerName, int Count)> Layers { get; set; }
 
         public List<(string RecordName, double Total)> Customs { get; set; }
+
+        /// <summary>选门图临时历史串（如 "G10选门：1124255 | G8选门：4221"）；为空时不输出</summary>
+        public string DoorHistory { get; set; }
     }
 
     /// <summary>
@@ -120,6 +123,10 @@ namespace FF14TreasureHunterACT
                     parts.Add($"{c.RecordName}：{c.Total.ToString("F0", CultureInfo.InvariantCulture)}");
                 lines.Add("其他：" + string.Join("，", parts));
             }
+
+            // ---------- 选门历史（临时，仅当前分段） ----------
+            if (!string.IsNullOrEmpty(data.DoorHistory))
+                lines.Add(data.DoorHistory);
 
             return lines;
         }

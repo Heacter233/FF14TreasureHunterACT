@@ -224,9 +224,20 @@ namespace FF14TreasureHunterACT
             _logCallback?.Invoke($"[地图] {mapName}");
         }
 
+        /// <summary>检测到小队组建的系统消息时，按开关请求自动分段。</summary>
+        private void CheckPartyFormationAutoSegment(string content)
+        {
+            if (string.IsNullOrEmpty(content)) return;
+            if (!ConfigManager.GetBool("auto_segment.party_formed_enabled", false)) return;
+            if (content.IndexOf("小队队长将跨服小队更改为了服务器内小队", StringComparison.Ordinal) < 0) return;
+            _state.PendingAutoSegment = true;
+            _logCallback?.Invoke("[分段] 检测到小队组建，将自动分段");
+        }
+
         private void HandleMapEvent(ParsedEvent evt)
         {
             string content = evt.Data["content"].ToString();
+            CheckPartyFormationAutoSegment(content);
 
             // 1. 地图完成关键词（多关键词 OR）
             string mapCompleteKw = ConfigManager.GetString("detection.map_complete_keyword", "");
@@ -294,6 +305,9 @@ namespace FF14TreasureHunterACT
             string entity = evt.Data.ContainsKey("entity") ? evt.Data["entity"].ToString() : "";
 
             _logCallback?.Invoke($"[消息] {entity}: {content}");
+
+            // 检测到小队组建（跨服小队转为服务器内小队）→ 自动分段
+            CheckPartyFormationAutoSegment(content);
 
             // ---------- 自动分段 ----------
             if (ConfigManager.GetBool("auto_segment.enabled", false))

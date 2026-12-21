@@ -272,6 +272,9 @@ namespace FF14TreasureHunterACT
                 }
                 catch { }
 
+                // 选门临时历史也是纯内存：启动时重置，避免同进程重载残留
+                VaultDoorHistory.Clear();
+
                 _costCalc = new CostCalculator();
                 _financialMgr = new FinancialManager(_costCalc);
 
