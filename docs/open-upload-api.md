@@ -46,7 +46,7 @@ X-Source-Version: <tool-version>
   "end_time": "2026-12-20T19:10:00+08:00",
   "end_reason": "finish",
   "contributor": "匿名",
-  "party_ids": ["optional-party-id"],
+  "party_ids": ["1002CAB5", "10026B24"],
   "layers": [
     {
       "layer_num": 1,
@@ -75,16 +75,57 @@ X-Source-Version: <tool-version>
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---:|---|
 | `schema` | int | 是 | 固定 `2` |
-| `map_id` | string | 是 | 必须是注册表中已知地图，例如 `G8`、`G10`、`G10_DEEP`、`G12`、`G14`、`G17`、`G18` |
+| `map_id` | string | 是 | 必须是下表中的已知地图 |
 | `zone_name` | string | 否 | 区域名；服务端可按注册表校正/识别地图 |
 | `mode` | string | 是 | `door`（选门）或 `plate`（盘子） |
 | `door_count` | int | 是 | 0/2/3；须与注册表一致 |
 | `start_time` | string | 是 | ISO 8601 时间，建议带时区 |
-| `end_time` | string | 否 | ISO 8601 时间 |
+| `end_time` | string | 否 | ISO 8601 时间；内容兜底去重需要它 |
 | `end_reason` | string | 否 | 如 `finish`、`bottom`、`leave`、`deep_split`、`plugin_unload` |
 | `contributor` | string | 否 | 贡献者显示名，默认 `匿名` |
-| `party_ids` | array | 否 | 队伍 ID 字符串数组 |
+| `party_ids` | array | 是（开放 API） | 1-8 个 8 位十六进制队伍成员 Entity ID；组成方法见下一节 |
 | `layers` | array | 是 | 层数据数组，至少 1 层，最多 50 层 |
+
+### 接受的 `map_id`
+
+| map_id | 地图 | 模式 | 门数 |
+|---|---|---|---:|
+| `G8` | 水城宝物库 | door | 2 |
+| `G10` | 运河宝物库 | door | 2 |
+| `G10_DEEP` | 运河宝物库深层 | door | 3 |
+| `G10_PLATE` | 运河宝物库神殿 | plate | 0 |
+| `G12` | 梦羽宝境 | door | 2 |
+| `G12_PLATE` | 梦羽宝殿 | plate | 0 |
+| `G14` | 惊奇百宝城 | door | 2 |
+| `G15` | 厄尔庇斯育体宝殿 | plate | 0 |
+| `G17` | 加加财富天坑 | door | 2 |
+| `G18` | 巡梦金库 | plate | 0 |
+
+`UNKNOWN` 不接受；开放 API 会直接拒绝未知地图。
+
+### `party_ids` 必填与组成方法
+
+`party_ids` 用于服务端生成 `party_hash`，判断同一队伍在不同客户端上传的同一趟数据：
+
+1. 来源是 ACT 日志的 `PartyList` 行（网络日志为 `11|timestamp|count|id1|id2|...`）：
+   ```
+   PartyList 0B:8:100227A5:1002B631:10019565:1001FFCD:100198AC:10026B24:1001FAB8:100273B6
+   ```
+2. 每个成员 ID 是 **8 位十六进制 Entity ID**（例：`1002B631`），不包含名字、服务器名、序号或自造 ID；
+3. 取当前队伍成员 ID（包含自己），去重；任务开始时快照，之后 `PartyList` 更新则同步到当前任务；排序由服务端完成，但提交前建议先按字符串排序；
+4. 如果没有 `PartyList`（单人/无法取得队伍列表），用 `ChangePrimaryPlayer`（`02:entityId:name`）里的自己 Entity ID 作为唯一元素；
+5. 最多 8 个 ID，不能为空数组；格式不合法的请求会被 400 拒绝。
+
+服务端计算：
+
+```php
+sort($party_ids);
+$party_hash = md5(implode(',', $party_ids));
+```
+
+因此**同一队伍必须使用同一组 Entity ID**；用名字/世界/随机 ID 会导致 `party_hash` 对不上，去重失败。
+
+官方插件 1.2.2.14 及更早版本实际发送的 `party_ids` 是空数组；服务端因此增加了下面的内容兜底去重，并且**空 `party_ids` 不参与 `party_hash` 精确匹配**（否则所有旧任务会共用空字符串的哈希）。官方插件下一版本也会按上述方法发送 `party_ids`。
 
 ### `layers[]` 字段
 
@@ -106,7 +147,10 @@ X-Source-Version: <tool-version>
 - `result` 只能是 `success` / `fail` / `unknown`；
 - 没有怪物、门、物品、特殊怪的层会被丢弃；
 - 物品种类、特殊怪按后台白名单做清洗/归类；
-- 重复上传按 `party_hash + start_timestamp`（±5 秒）识别，同一趟按层合并，不会直接覆盖已有数据。
+- 重复上传识别分两层：
+  1. **队伍 ID 去重**：请求携带 `party_ids` 时，`party_hash` 相同且 `start_time` 相差 ≤5 秒；空 `party_ids` 不参与这一层；
+  2. **内容兜底去重**（处理官方旧版空 `party_ids` / 跨工具时间差）：同 `map_id`、`start_time` 与 `end_time` 各自相差 ≤10 秒、层数相同、每层选定门相同、普通怪与特殊怪集合相同，就视为同一趟；
+- 命中重复后按层合并（谁的信息全保留谁），不会直接覆盖已有数据。
 
 ## 4. 响应
 
