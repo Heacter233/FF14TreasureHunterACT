@@ -1,0 +1,181 @@
+# 挖宝数据开放上传 API
+
+本接口用于第三方程序向 **宝库观测站** 上传 FF14 挖宝（宝物库）数据。  
+官方 ACT 插件仍使用原有的 `X-Auth-Key` 通道；本规范只描述开放 API 的 `X-API-Key` 通道。
+
+> 本文档只保存在代码仓库中，没有公开网站页面。
+
+## 1. 接口地址
+
+```http
+POST https://heikadi.top/FF14ds/WBKJ/deep/upload.php
+Content-Type: application/json; charset=utf-8
+X-API-Key: <secret>
+X-Source-Version: <tool-version>
+```
+
+- 只支持 **HTTPS** 与 `POST`；
+- 请求头中的 `X-API-Key` 必须来自管理员在后台「开放API」中生成的密钥；
+- 同一个请求不能同时携带 `X-API-Key` 和旧接口的 `X-Auth-Key`；
+- 请求体必须是 JSON，且 `schema` **必须为 `2`**（开放 API 不接受 v1）。
+
+## 2. 请求头
+
+| Header | 必填 | 说明 |
+|---|---|---|
+| `Content-Type` | 是 | `application/json; charset=utf-8` |
+| `X-API-Key` | 是 | 后台生成的密钥（`vh_` 开头） |
+| `X-Source-Version` | 是 | 调用方工具版本，1-64 位，只能包含字母、数字、`.`、`_`、`+`、`-` |
+| `User-Agent` | 否 | 建议填写工具名/版本，便于排查 |
+
+**来源标识 `source` 不需要也不能由请求体指定**：服务端直接使用该 `X-API-Key` 绑定的来源，防止伪造或冒名。
+每次请求实际使用的密钥 ID 也会记录在任务上。
+
+## 3. 请求体
+
+结构与官方插件 schema v2 一致：
+
+```json
+{
+  "schema": 2,
+  "map_id": "G8",
+  "zone_name": "水城宝物库",
+  "mode": "door",
+  "door_count": 2,
+  "start_time": "2026-12-20T19:00:00+08:00",
+  "end_time": "2026-12-20T19:10:00+08:00",
+  "end_reason": "finish",
+  "contributor": "匿名",
+  "party_ids": ["optional-party-id"],
+  "layers": [
+    {
+      "layer_num": 1,
+      "monster": "水城…",
+      "monsters": ["水城…"],
+      "monster_id": null,
+      "special_monsters": [
+        {"name": "哥布林寻宝猎人", "count": 1}
+      ],
+      "items": ["…"],
+      "door": {
+        "chosen": "左",
+        "result": "success",
+        "guaranteed": false,
+        "time": "2026-12-20T19:02:00+08:00"
+      },
+      "plate": null,
+      "transform": false
+    }
+  ]
+}
+```
+
+### 字段说明
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---:|---|
+| `schema` | int | 是 | 固定 `2` |
+| `map_id` | string | 是 | 必须是注册表中已知地图，例如 `G8`、`G10`、`G10_DEEP`、`G12`、`G14`、`G17`、`G18` |
+| `zone_name` | string | 否 | 区域名；服务端可按注册表校正/识别地图 |
+| `mode` | string | 是 | `door`（选门）或 `plate`（盘子） |
+| `door_count` | int | 是 | 0/2/3；须与注册表一致 |
+| `start_time` | string | 是 | ISO 8601 时间，建议带时区 |
+| `end_time` | string | 否 | ISO 8601 时间 |
+| `end_reason` | string | 否 | 如 `finish`、`bottom`、`leave`、`deep_split`、`plugin_unload` |
+| `contributor` | string | 否 | 贡献者显示名，默认 `匿名` |
+| `party_ids` | array | 否 | 队伍 ID 字符串数组 |
+| `layers` | array | 是 | 层数据数组，至少 1 层，最多 50 层 |
+
+### `layers[]` 字段
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `layer_num` | int | 层号 |
+| `monster` | string | 代表普通怪 |
+| `monsters` | array<string> | 本层普通怪列表 |
+| `special_monsters` | array | `[{ "name": "...", "count": 1 }]` |
+| `items` | array<string> | 本层战利品列表 |
+| `door` | object / null | 选门结果：`chosen`（左/中/右）、`result`（success/fail/unknown）、`guaranteed`、`time` |
+| `plate` | object / null | 盘子玩法对象，按现有 schema v2 结构 |
+| `transform` | bool | 本层是否出现「召唤式变动 / 层级变化」 |
+
+归一化规则（服务端会执行）：
+
+- 2 门图 `door.chosen` 只接受 `左` / `右`；3 门图只接受 `左` / `中` / `右`；
+- `plate` 图忽略门字段；
+- `result` 只能是 `success` / `fail` / `unknown`；
+- 没有怪物、门、物品、特殊怪的层会被丢弃；
+- 物品种类、特殊怪按后台白名单做清洗/归类；
+- 重复上传按 `party_hash + start_timestamp`（±5 秒）识别，同一趟按层合并，不会直接覆盖已有数据。
+
+## 4. 响应
+
+成功和常见状态都返回 JSON：
+
+```json
+// 200 新增成功
+{"status":"success","message":"Data uploaded","schema":2,"map_id":"G8","layers":3,"source":"other-tool"}
+
+// 200 同一趟重复上传，按层合并
+{"status":"merged","message":"已按层合并（新增 1 层 / 补全 2 层）","source":"other-tool"}
+
+// 200 来源停用/隔离、地图暂停：数据被忽略，客户端不应重试轰炸
+{"status":"ignored","message":"Source other-tool is disabled or quarantined"}
+```
+
+错误响应：
+
+| HTTP | 示例 `status` | 说明 |
+|---:|---|---|
+| 400 | `error` | JSON 格式错误、schema 不是 2、未知地图、缺字段、无有效层等 |
+| 401/403 | `rejected` | 密钥缺失/无效、密钥停用、来源未配置 |
+| 413 | `error` | 请求体超过 1MB |
+| 429 | `rate_limited` | 超过该密钥的限速；响应带 `Retry-After` |
+| 500 | `error` | 服务端/数据库异常 |
+
+`verify_api_key` 在鉴权时会返回 `403 rejected`（无效/停用密钥）。  
+来源被停用或隔离时返回 **200 ignored**，避免客户端反复重试；客户端看到 `ignored` 后应停止发送该来源的数据。
+
+## 5. 限速与大小限制
+
+- 每把密钥有独立限速 `rate_limit_seconds`（后台生成密钥时设置，默认 1 秒/次；`0` 表示不限制）；
+- 超限返回 429，`Retry-After` 为需要等待的秒数；
+- 请求体最大 1MB；
+- 单次最多 50 层。
+
+## 6. 来源与密钥
+
+- 每个密钥绑定一个来源 `source`；
+- 管理员在后台「开放API」页面可以：
+  - 新增来源；
+  - 为来源生成密钥（密钥只显示一次，服务端只保存 SHA-256）；
+  - 停用/启用密钥；
+  - 轮换密钥（旧密钥立即失效）；
+  - 删除密钥；
+  - 停用/启用来源；
+  - **隔离**来源（后续上传返回 ignored，已有任务从统计中排除）；
+  - 解除隔离；
+  - **删除来源数据**（仅隔离状态下可用；删除前自动备份数据库）。
+- 任务入库时记录：
+  - `source`：来源标识（由密钥绑定，不采信请求体）；
+  - `source_version`：`X-Source-Version`；
+  - `api_key_id`：实际使用的密钥；
+- 任务数据隔离基于 `tasks.quarantined`；隔离来源后统计缓存重建时排除这些任务，贡献者汇总也会重算。
+
+## 7. 示例
+
+```bash
+curl -X POST 'https://heikadi.top/FF14ds/WBKJ/deep/upload.php' \
+  -H 'Content-Type: application/json; charset=utf-8' \
+  -H 'X-API-Key: vh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' \
+  -H 'X-Source-Version: 1.0.0' \
+  -H 'User-Agent: OtherTool/1.0.0' \
+  -d @payload.json
+```
+
+## 8. 注意事项
+
+- 不要在日志、截图、代码仓库中暴露完整密钥；如泄露，请在后台立即轮换或删除；
+- 不要把官方插件的 `X-Auth-Key` 拆出来复用，也不要把本接口密钥用在不同来源的多个程序上；
+- 新来源默认直接计入统计（后台创建后可随时隔离）；
+- 官方插件通道继续按原 UA/版本规则工作，不受本规范影响。
