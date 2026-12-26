@@ -16,6 +16,8 @@
 
 配套数据站（宝库观测站）：<https://heikadi.top/FF14ds/WBKJ/deep/>
 
+第三方数据上传开放 API 规范：[docs/open-upload-api.md](docs/open-upload-api.md)
+
 ### 1.2.2.14 — 选门图临时历史 + 小队组建自动分段
 
 - 6 张选门图（G8 / G10 / G10_DEEP / G12 / G14 / G17）在本地内存里记录每趟到达的区号，拼接成 `G10选门：1124255` 这种历史串；`X` 表示最终区并原样保留；
