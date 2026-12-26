@@ -80,10 +80,10 @@ X-Source-Version: <tool-version>
 | `mode` | string | 是 | `door`（选门）或 `plate`（盘子） |
 | `door_count` | int | 是 | 0/2/3；须与注册表一致 |
 | `start_time` | string | 是 | ISO 8601 时间，建议带时区 |
-| `end_time` | string | 否 | ISO 8601 时间；内容兜底去重需要它 |
+| `end_time` | string | 否 | ISO 8601 时间；仅用于展示与结束时间补全，不参与过渡期内容去重 |
 | `end_reason` | string | 否 | 如 `finish`、`bottom`、`leave`、`deep_split`、`plugin_unload` |
 | `contributor` | string | 否 | 贡献者显示名，默认 `匿名` |
-| `party_ids` | array | 是（开放 API） | 1-8 个 8 位十六进制队伍成员 Entity ID；组成方法见下一节 |
+| `party_ids` | array | 否（过渡期） | 0-8 个 8 位十六进制队伍成员 Entity ID；允许空数组或省略；组成方法见下一节 |
 | `layers` | array | 是 | 层数据数组，至少 1 层，最多 50 层 |
 
 ### 接受的 `map_id`
@@ -103,9 +103,11 @@ X-Source-Version: <tool-version>
 
 `UNKNOWN` 不接受；开放 API 会直接拒绝未知地图。
 
-### `party_ids` 必填与组成方法
+### `party_ids`（过渡期可选）与当前组成方法
 
-`party_ids` 用于服务端生成 `party_hash`，判断同一队伍在不同客户端上传的同一趟数据：
+过渡期为兼容尚未升级的客户端，`party_ids` **允许为空数组或省略**；此时服务端完全使用下面的内容兜底去重。若提供，则仍是 0-8 个 8 位十六进制 Entity ID。
+
+`party_ids` 用于服务端生成 `party_hash`，并入库保存，供后续跨工具验证。过渡期当前**不把队伍 ID 作为判重依据**；当前官方插件的组成方法是：
 
 1. 来源是 ACT 日志的 `PartyList` 行（网络日志为 `11|timestamp|count|id1|id2|...`）：
    ```
@@ -114,7 +116,7 @@ X-Source-Version: <tool-version>
 2. 每个成员 ID 是 **8 位十六进制 Entity ID**（例：`1002B631`），不包含名字、服务器名、序号或自造 ID；
 3. 取当前队伍成员 ID（包含自己），去重；任务开始时快照，之后 `PartyList` 更新则同步到当前任务；排序由服务端完成，但提交前建议先按字符串排序；
 4. 如果没有 `PartyList`（单人/无法取得队伍列表），用 `ChangePrimaryPlayer`（`02:entityId:name`）里的自己 Entity ID 作为唯一元素；
-5. 最多 8 个 ID，不能为空数组；格式不合法的请求会被 400 拒绝。
+5. 最多 8 个 ID；可以为空数组或省略；非空 ID 格式不合法会被 400 拒绝。
 
 服务端计算：
 
@@ -123,9 +125,9 @@ sort($party_ids);
 $party_hash = md5(implode(',', $party_ids));
 ```
 
-因此**同一队伍必须使用同一组 Entity ID**；用名字/世界/随机 ID 会导致 `party_hash` 对不上，去重失败。
+**同一队伍将来启用精确去重时必须使用同一组 Entity ID**；用名字/世界/随机 ID 会导致 `party_hash` 对不上。当前 `PartyList` + 自己 ID 的组合仍在校验不同第三方工具是否得到一致结果，因此过渡期**不以队伍 ID 判重**，当前唯一判重依据是下文的同图、开始时间 ±10 秒、每层门方向与怪物种类一致的内容兜底。
 
-官方插件 1.2.2.14 及更早版本实际发送的 `party_ids` 是空数组；服务端因此增加了下面的内容兜底去重，并且**空 `party_ids` 不参与 `party_hash` 精确匹配**（否则所有旧任务会共用空字符串的哈希）。官方插件下一版本也会按上述方法发送 `party_ids`。
+官方插件 1.2.2.14 及更早版本实际发送的 `party_ids` 是空数组；服务端因此增加了内容兜底去重，旧任务的空哈希不参与任何匹配。官方插件下一版本会按上述方法发送 `party_ids`，但过渡期只入库保存，等跨工具验证稳定后再启用 `party_hash` 精确去重。
 
 ### `layers[]` 字段
 
@@ -147,9 +149,8 @@ $party_hash = md5(implode(',', $party_ids));
 - `result` 只能是 `success` / `fail` / `unknown`；
 - 没有怪物、门、物品、特殊怪的层会被丢弃；
 - 物品种类、特殊怪按后台白名单做清洗/归类；
-- 重复上传识别分两层：
-  1. **队伍 ID 去重**：请求携带 `party_ids` 时，`party_hash` 相同且 `start_time` 相差 ≤5 秒；空 `party_ids` 不参与这一层；
-  2. **内容兜底去重**（处理官方旧版空 `party_ids` / 跨工具时间差）：同 `map_id`、`start_time` 与 `end_time` 各自相差 ≤10 秒、层数相同、每层选定门相同、普通怪与特殊怪集合相同，就视为同一趟；
+- 过渡期重复上传识别只用**内容兜底去重**：同 `map_id`、同 `mode`、`start_time` 相差 ≤10 秒、层数相同，且每层选定门相同、每层怪物种类集合相同，就视为同一趟。怪物种类忽略出现顺序、数量/重复以及普通怪/特殊怪标记，避免客户端刷新延迟或分类差异导致漏判；不比较 `end_time`；
+- `party_ids` 仍会校验格式、去重并原样写入 `party_hash`，但过渡期不参与判重；等不同工具的 ID 组成验证一致后再启用精确匹配；
 - 命中重复后按层合并（谁的信息全保留谁），不会直接覆盖已有数据。
 
 ## 4. 响应
