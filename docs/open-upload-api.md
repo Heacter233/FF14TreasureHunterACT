@@ -1,7 +1,7 @@
-# 挖宝数据开放上传 API
+# 挖宝数据开放 API
 
-本接口用于第三方程序向 **宝库观测站** 上传 FF14 挖宝（宝物库）数据。  
-官方 ACT 插件仍使用原有的 `X-Auth-Key` 通道；本规范只描述开放 API 的 `X-API-Key` 通道。
+本接口用于第三方程序向 **宝库观测站** 上传 FF14 挖宝（宝物库）数据，并允许使用同一把开放 API 密钥读取预测数据。  
+官方 ACT 插件仍使用原有的 `X-Auth-Key` 通道和 `recommend.php` 旧双密钥通道；本规范描述开放 API 的 `X-API-Key` 通道。
 
 > 本文档只保存在代码仓库中，没有公开网站页面。
 
@@ -173,7 +173,36 @@ curl -X POST 'https://heikadi.top/FF14ds/WBKJ/deep/upload.php' \
   -d @payload.json
 ```
 
-## 8. 注意事项
+## 8. 读取预测数据 API
+
+开放 API 密钥也可以读取站点当前的预测数据（与 `recommend.php` 相同的投影），用于第三方工具做选门/盘子建议。
+
+```http
+GET https://heikadi.top/FF14ds/WBKJ/deep/recommend.php?map=G8&version=<data_version>
+X-API-Key: <secret>
+```
+
+- 只需要 `X-API-Key`，不需要旧接口的 `X-Client-Key` / `X-Auth-Key`；
+- 如果同时携带旧通道的密钥头，返回 400；
+- 查询参数与旧 `recommend.php` 相同：
+  - `map`：可选，只返回指定地图（如 `G8`、`G10_DEEP`）；
+  - `version`：可选，客户端已缓存的 `data_version`；相同则返回 `{"schema":1,"unchanged":true,"data_version":"..."}`；
+- 响应结构仍是 `recommend.php` 原有的 schema 1 投影：
+  - `maps.<map_id>.layers.<layer>.overall` / `combos` / `overall_doors`；
+  - `maps.<map_id>.plate.<layer>`；
+  - `allowed_monsters` / `allowed_specials` / `allowed_items` / `monster_freq`。
+- 预测数据由后台缓存生成，已经排除被隔离来源和 `UNKNOWN` 地图的数据；
+- 读取接口不使用上传的 `last_used_at` 限速；但**密钥停用**或**来源停用/隔离**时直接返回 403，不会返回预测数据；
+- 读取会使该密钥的 `request_count` +1，便于后台查看使用量。
+
+示例：
+
+```bash
+curl 'https://heikadi.top/FF14ds/WBKJ/deep/recommend.php?map=G10'
+  -H 'X-API-Key: vh_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+```
+
+## 9. 注意事项
 
 - 不要在日志、截图、代码仓库中暴露完整密钥；如泄露，请在后台立即轮换或删除；
 - 不要把官方插件的 `X-Auth-Key` 拆出来复用，也不要把本接口密钥用在不同来源的多个程序上；

@@ -16,7 +16,7 @@
 
 配套数据站（宝库观测站）：<https://heikadi.top/FF14ds/WBKJ/deep/>
 
-第三方数据上传开放 API 规范：[docs/open-upload-api.md](docs/open-upload-api.md)
+第三方数据开放 API 规范（上传 + 读取预测数据）：[docs/open-upload-api.md](docs/open-upload-api.md)
 
 ### 1.2.2.14 — 选门图临时历史 + 小队组建自动分段
 
