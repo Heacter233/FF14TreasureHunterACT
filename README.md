@@ -18,6 +18,8 @@
 
 第三方数据开放 API 规范（上传 + 读取预测数据）：[docs/open-upload-api.md](docs/open-upload-api.md)
 
+挖宝采集与上传数据规范（门、怪物、战利品、服务端归一化与判重）：[docs/vault-collection-and-upload-spec.md](docs/vault-collection-and-upload-spec.md)
+
 ### 1.2.2.14 — 选门图临时历史 + 小队组建自动分段
 
 - 6 张选门图（G8 / G10 / G10_DEEP / G12 / G14 / G17）在本地内存里记录每趟到达的区号，拼接成 `G10选门：1124255` 这种历史串；`X` 表示最终区并原样保留；
