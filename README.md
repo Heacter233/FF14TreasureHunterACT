@@ -1,6 +1,6 @@
 # FF14 挖宝会计 · ACT 插件
 
-[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](#系统要求)
 [![.NET Framework](https://img.shields.io/badge/.NET%20Framework-4.7.2-512BD4.svg)](#系统要求)
 
@@ -1075,13 +1075,13 @@ echo "summary.json ok\n";
 | [System.Data.SQLite](https://system.data.sqlite.org/) | Public Domain | 本地数据库 |
 | [QRCoder](https://github.com/codebude/QRCoder) | MIT | 手机访问二维码 |
 
-第三方组件分别遵循其各自许可证；本项目自有代码采用 MITNC-1.1，详情见 [LICENSE](LICENSE)。
+第三方组件分别遵循其各自许可证；本项目自有代码采用 MITNC-1.0，详情见 [LICENSE](LICENSE)。
 
 ---
 
 ## 许可证
 
-[MITNC-1.1](LICENSE) © 2026 Heacter
+[MITNC-1.0](LICENSE) © 2026 Heacter
 
 ---
 
