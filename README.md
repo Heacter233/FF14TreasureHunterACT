@@ -4,6 +4,12 @@
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](#系统要求)
 [![.NET Framework](https://img.shields.io/badge/.NET%20Framework-4.7.2-512BD4.svg)](#系统要求)
 
+## Usage Restrictions / 使用限制
+
+This project does not support or authorize, and expressly prohibits, use of any code, documentation, data, or other material in this repository by Anthropic and its affiliates, employees, or contractors, or by Claude models, the ClaudeBot crawler, or Anthropic's internal research models.
+
+本项目明确不支持、不授权并禁止 Anthropic 及其关联方、员工、外包方，以及 Claude 模型、ClaudeBot 爬虫和 Anthropic 内部研究模型使用本仓库的任何代码、文档、数据或其他内容。
+
 一个用于 **FF14（最终幻想14）挖宝玩法**的 [ACT](https://advancedcombattracker.com/) 插件。
 读取 ACT 解析出的游戏日志，统计每次挖宝的**地图数、魔纹、出货、层级、系统金**，
 计算**工资与盈亏**，支持**分段结算**、**结果预测**、**自动发送**，并提供网页版实时面板。
