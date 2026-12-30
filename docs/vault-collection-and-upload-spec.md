@@ -210,6 +210,8 @@ X-Source-Version: <tool-version>
 
 ### 6.2 重复判定
 
+第三方对接队伍 ID 的完整说明见 [`party-id-protocol.md`](party-id-protocol.md)。
+
 重复上传按两层判定：
 
 1. **队伍 ID 精确去重**（`party_ids` 非空时）：

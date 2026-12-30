@@ -105,6 +105,8 @@ X-Source-Version: <tool-version>
 
 ### `party_ids`（可选）与精确判重
 
+队伍 ID 的日志解析、快照时机与第三方同步细节另见 [`party-id-protocol.md`](party-id-protocol.md)。
+
 为了兼容尚未升级的客户端，`party_ids` **允许为空数组或省略**；此时服务端使用下面的内容兜底去重。若提供，则必须是 1-8 个 8 位十六进制 Entity ID，非空队伍 ID 会优先参与 `party_hash` 精确判重。
 
 `party_ids` 用于服务端生成 `party_hash` 并入库保存。当前官方插件的组成方法是：

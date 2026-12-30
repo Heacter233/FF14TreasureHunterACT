@@ -26,6 +26,8 @@ This project does not support or authorize, and expressly prohibits, use of any 
 
 挖宝采集与上传数据规范（门、怪物、战利品、服务端归一化与判重）：[docs/vault-collection-and-upload-spec.md](docs/vault-collection-and-upload-spec.md)
 
+队伍 ID（`party_ids`）组成与第三方同步规范：[docs/party-id-protocol.md](docs/party-id-protocol.md)
+
 ### 1.2.2.15 — 队伍 ID 精确判重 + 修复大数据组合取数口径
 
 **队伍 ID：**
