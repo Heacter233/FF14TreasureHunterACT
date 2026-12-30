@@ -42,6 +42,8 @@ namespace FF14TreasureHunterACT
         public string EndTime;
         public string EndReason = "";
         public List<VaultLayer> Layers = new List<VaultLayer>();
+        /// <summary>本趟开始时的队伍成员 Entity ID（8 位十六进制，服务端排序后算 party_hash）</summary>
+        public List<string> PartyIds = new List<string>();
     }
 
     /// <summary>
@@ -101,6 +103,9 @@ namespace FF14TreasureHunterACT
         /// <summary>本趟最后到达的区号：1-9 或 X（最终区），只用于临时选门历史</summary>
         private string _zonePosition;
         private static readonly Regex ZoneNumRegex = new Regex(@"第([一二三四五六七八九十]+)区", RegexOptions.Compiled);
+        private readonly List<string> _partyIds = new List<string>();
+        private string _selfEntityId = "";
+        private static readonly Regex PartyIdRegex = new Regex(@"^[0-9A-Fa-f]{8}$", RegexOptions.Compiled);
         private VaultZone _zone;
 
         // ---------- 同名区域消歧（乌兹奈藏宝运河：普通 / 深层 共用区域名） ----------
@@ -225,6 +230,8 @@ namespace FF14TreasureHunterACT
                 {
                     case "ChatLog": HandleChat(payload, timeStr); break;
                     case "ChangeMap": HandleChangeMap(payload); break;
+                    case "PartyList": HandlePartyList(payload); break;
+                    case "ChangePrimaryPlayer": HandlePrimaryPlayer(payload); break;
                     case "AddCombatant": HandleAddCombatant(payload); break;
                     case "261": Handle261(payload); break;
                     case "273": Handle273(payload); break;
@@ -402,16 +409,24 @@ namespace FF14TreasureHunterACT
             _recentItems.Clear();
 
             _zone = def;
+
+            // 队伍 ID（8 位十六进制 Entity ID）：优先当前 PartyList，没有队伍列表时用自己
+            var partySnapshot = new List<string>(_partyIds);
+            if (partySnapshot.Count == 0 && !string.IsNullOrEmpty(_selfEntityId))
+                partySnapshot.Add(_selfEntityId);
+
             _task = new VaultTask
             {
                 MapId = def.MapId,
                 ZoneName = def.Zone,
                 Mode = def.Mode,
                 DoorCount = def.DoorCount,
-                StartTime = NowIso()
+                StartTime = NowIso(),
+                PartyIds = partySnapshot
             };
             _currentLayer = def.Mode == "plate" ? 0 : 1;
             _zonePosition = def.Mode == "door" ? "1" : null;
+
             _layer = new VaultLayer { LayerNum = _currentLayer };
             _taskStartedUtc = DateTime.UtcNow;
             _acceptMonsters = true;
@@ -571,6 +586,56 @@ namespace FF14TreasureHunterACT
                 case "leave": return "离开宝物库";
                 case "interrupted": return "新任务打断";
                 default: return r ?? "-";
+            }
+        }
+
+        // ============================================================
+        // 队伍 ID（PartyList / ChangePrimaryPlayer）
+        // ============================================================
+
+        /// <summary>
+        /// ACT 的 PartyList 行：0B:count:id1:id2:...
+        /// 取全部 8 位十六进制 Entity ID；与服务端 party_hash 的输入一致。
+        /// </summary>
+        private void HandlePartyList(string payload)
+        {
+            if (string.IsNullOrEmpty(payload)) return;
+            var parts = payload.Split(':');
+            if (parts.Length < 2) return;
+            int count;
+            if (!int.TryParse(parts[1], out count)) return;
+
+            var ids = new List<string>();
+            for (int i = 2; i < parts.Length && ids.Count < count; i++)
+            {
+                string id = parts[i].Trim();
+                if (PartyIdRegex.IsMatch(id)) ids.Add(id.ToUpperInvariant());
+            }
+            ids = new List<string>(new HashSet<string>(ids, StringComparer.Ordinal));
+
+            lock (_lock)
+            {
+                _partyIds.Clear();
+                _partyIds.AddRange(ids);
+                if (_task != null)
+                    _task.PartyIds = new List<string>(ids);
+            }
+        }
+
+        /// <summary>ACT 的 ChangePrimaryPlayer 行：02:entityId:name；保留自己的 ID 作为单人兜底</summary>
+        private void HandlePrimaryPlayer(string payload)
+        {
+            if (string.IsNullOrEmpty(payload)) return;
+            var parts = payload.Split(':');
+            if (parts.Length < 2) return;
+            string id = parts[1].Trim();
+            if (!PartyIdRegex.IsMatch(id)) return;
+            id = id.ToUpperInvariant();
+            lock (_lock)
+            {
+                _selfEntityId = id;
+                if (_task != null && _task.PartyIds.Count == 0)
+                    _task.PartyIds.Add(id);
             }
         }
 
@@ -1682,6 +1747,11 @@ namespace FF14TreasureHunterACT
             string nickname = ConfigManager.GetString("vault.nickname", "");
             if (string.IsNullOrWhiteSpace(nickname)) nickname = "匿名";
 
+            var partyIds = new JArray();
+            var sortedPartyIds = new List<string>(t.PartyIds);
+            sortedPartyIds.Sort(StringComparer.Ordinal);
+            foreach (var pid in sortedPartyIds) partyIds.Add(pid);
+
             var obj = new JObject
             {
                 ["schema"] = 2,
@@ -1694,7 +1764,7 @@ namespace FF14TreasureHunterACT
                 ["end_time"] = t.EndTime,
                 ["end_reason"] = t.EndReason,
                 ["client"] = PluginInfo.UserAgent,
-                ["party_ids"] = new JArray(),
+                ["party_ids"] = partyIds,
                 ["layers"] = layers
             };
 

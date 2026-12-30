@@ -26,6 +26,26 @@ This project does not support or authorize, and expressly prohibits, use of any 
 
 挖宝采集与上传数据规范（门、怪物、战利品、服务端归一化与判重）：[docs/vault-collection-and-upload-spec.md](docs/vault-collection-and-upload-spec.md)
 
+### 1.2.2.15 — 队伍 ID 精确判重 + 修复大数据组合取数口径
+
+**队伍 ID：**
+
+- 官方插件开始从 `PartyList` 记录当前队伍成员 8 位十六进制 Entity ID；取不到队伍列表时使用自己的 `ChangePrimaryPlayer` Entity ID；
+- 任务开始时快照，之后 `PartyList` 更新会同步到当前任务；上传前排序，空列表仍允许（兼容旧版本）；
+- 服务端对非空 `party_ids` 启用精确判重：`party_hash` 相同 + 同图同模式 + 开始时间相差 ≤5 秒；空 ID 或未命中时继续走内容兜底；
+- 空数组绝不再共用 `md5('')` 判重，避免旧客户端之间或不同队伍之间误合并。
+
+**服务端大数据推荐修复：**
+
+- 修复 `update_cache.php` 的门层统计只读取 `l.monster`、没读取完整 `l.monsters` 的问题；
+- 服务端组合代表怪现在和客户端一样，按本层完整普通怪列表取「本地图历史出现最少、并列按名称」的那只；
+- 已重建推荐缓存，旧缓存生成的组合键会自然更新到新版本。
+
+**物品数据：**
+
+- 本次不新增物品推荐组合，也不改上传字段；
+- 已确认选门图每层的 `items` 仍按原链路采集、上传并入库，供后续使用。
+
 ### 1.2.2.14 — 选门图临时历史 + 小队组建自动分段
 
 - 6 张选门图（G8 / G10 / G10_DEEP / G12 / G14 / G17）在本地内存里记录每趟到达的区号，拼接成 `G10选门：1124255` 这种历史串；`X` 表示最终区并原样保留；
