@@ -105,7 +105,7 @@ namespace FF14TreasureHunterACT
             {
                 itemName = content.Substring(selfPrefix.Length).Trim().TrimEnd('。', '.');
             }
-            // 情况2：带名字 —— “顶之座黑卡蒂获得了“深红木原木”×3。”
+            // 情况2：带名字 —— “玩家名获得了“深红木原木”×3。”
             else
             {
                 var m = QuotedLootRegex.Match(content);
@@ -264,7 +264,7 @@ namespace FF14TreasureHunterACT
         // ---------- ChangePrimaryPlayer ----------
         private ParsedEvent ParseChangePrimaryPlayer(string payload, string ts, string raw)
         {
-            // "02:1002CAB5:顶之座黑卡蒂"
+            // "02:1002CAB5:玩家名"
             var parts = payload.Split(':');
             if (parts.Length < 3) return null;
 
